@@ -198,10 +198,12 @@ pub struct Upstream {
     /// 仅有探针分时的分数上限，由 run_relative_score_task 按组动态写入
     unmeasured_cap: AtomicU32,
 
-    // 相对归一化评分（enable_relative_scoring 开启时使用）
+    // 实测吞吐速率：两种评分模式都记录，相对模式用于归一化，绝对模式只供分数表展示
     throughput_rate_mibs: AtomicU64, // 最近实测吞吐速率（MiB/s，存 f64 bits，EMA）
     throughput_updated_secs: AtomicU64, // 吞吐速率最后更新时间（秒）
-    probe_quality: AtomicU64,        // 连续探针质量（0~1，存 f64 bits）
+
+    // 连续探针质量：仅相对归一化评分（enable_relative_scoring 开启时）使用
+    probe_quality: AtomicU64,              // 探针质量（0~1，存 f64 bits）
     probe_quality_updated_secs: AtomicU64, // 探针质量最后更新时间（秒）
 }
 
@@ -356,15 +358,17 @@ impl Upstream {
             let speed_mbps = mib_per_sec * MIB_TO_MBPS;
             let delta_mib = format!("{:.2}", sum_d as f64 / 1024.0 / 1024.0);
 
+            // 实测速率与评分口径无关：两种模式都记录 EMA，供分数表的 rate 列展示。
+            let old_rate = load_f64(&self.throughput_rate_mibs);
+            let last = self.throughput_updated_secs.load(Ordering::Relaxed);
+            let new_rate =
+                blend_rate_mibs(old_rate, last, now, self.quic_stale_secs(), mib_per_sec);
+            store_f64(&self.throughput_rate_mibs, new_rate);
+            self.throughput_updated_secs.store(now, Ordering::Relaxed);
+
             if relative_mode {
-                // 相对模式：只记录实测速率（MiB/s 的 EMA），不直接写 tcp_score。
+                // 相对模式：只记录实测速率，不直接写 tcp_score。
                 // tcp_score 由 run_relative_score_task 统一做组内归一化后写入。
-                let old_rate = load_f64(&self.throughput_rate_mibs);
-                let last = self.throughput_updated_secs.load(Ordering::Relaxed);
-                let new_rate =
-                    blend_rate_mibs(old_rate, last, now, self.quic_stale_secs(), mib_per_sec);
-                store_f64(&self.throughput_rate_mibs, new_rate);
-                self.throughput_updated_secs.store(now, Ordering::Relaxed);
                 debug!(
                     id = %self.id,
                     alive = alive,
@@ -389,6 +393,7 @@ impl Upstream {
                     active = active,
                     delta_mib = %delta_mib,
                     speed_mbps = speed_mbps,
+                    rate_mbps = new_rate * MIB_TO_MBPS,
                     score = blended,
                     "upstream per-active-conn score"
                 );
@@ -3396,6 +3401,70 @@ mod tests {
         assert!((blend_rate_mibs(0.0, 0, 110, 480, 4.0) - 4.0).abs() < 1e-9);
         // 旧值已过期：直接覆盖，不被几小时前的速率拉偏一半
         assert!((blend_rate_mibs(2.0, 100, 100 + 480, 480, 4.0) - 4.0).abs() < 1e-9);
+    }
+
+    /// 速率记录与评分口径无关：绝对模式下分数表的 rate 列也必须有值。
+    ///
+    /// 用一个真实的 loopback TCP 连接产生 `tcpi_bytes_received` 增量，靠暂停的
+    /// 虚拟时钟驱动采样周期。两处同步都不能省：
+    /// - 写数据前必须确认首轮基线已建立，否则首轮可能把 64 KiB 直接当成基线，增量恒为 0；
+    /// - 写完后必须在对端读出来，`read_exact` 返回才证明字节已计入 `tcpi_bytes_received`，
+    ///   不能依赖 loopback 的投递时机（`write` 只保证进了发送缓冲）。
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn rate_is_recorded_in_absolute_mode() {
+        use std::os::fd::AsRawFd;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        /// 轮询等待条件成立，期间不推进时钟；只给有限轮调度机会，超时直接失败。
+        async fn wait_until(mut cond: impl FnMut() -> bool, what: &str) {
+            for _ in 0..128 {
+                if cond() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+            panic!("等待超时：{what}");
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+
+        let up = Upstream::new("abs", addr, vec!["default".to_string()], 1.0);
+        let _token = up.track(client.as_raw_fd());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(Arc::clone(&up).run_score_task(false, cancel.clone()));
+
+        // 首轮只建立字节基线：`last_check_secs` 被写入即说明这一轮跑过且 get_tcp_info 成功。
+        tokio::time::advance(Duration::from_secs(2)).await;
+        wait_until(
+            || up.last_check_secs.load(Ordering::Relaxed) > 0,
+            "首轮采样未执行",
+        )
+        .await;
+
+        // 让下行真的收到字节，下一轮才有增量
+        server.write_all(&[0u8; 64 * 1024]).await.unwrap();
+        let mut sink = vec![0u8; 64 * 1024];
+        client.read_exact(&mut sink).await.unwrap();
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        wait_until(
+            || up.throughput_updated_secs.load(Ordering::Relaxed) > 0,
+            "绝对模式未记录速率",
+        )
+        .await;
+
+        cancel.cancel();
+        let _ = task.await;
+
+        assert!(
+            load_f64(&up.throughput_rate_mibs) > 0.0,
+            "绝对模式必须写入实测速率"
+        );
+        assert!(up.tcp_score_initialized(), "绝对模式仍应写 TCP 分");
     }
 
     #[test]
