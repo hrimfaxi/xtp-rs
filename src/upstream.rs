@@ -202,9 +202,16 @@ pub struct Upstream {
     throughput_rate_mibs: AtomicU64, // 最近实测吞吐速率（MiB/s，存 f64 bits，EMA）
     throughput_updated_secs: AtomicU64, // 吞吐速率最后更新时间（秒）
 
-    // 连续探针质量：仅相对归一化评分（enable_relative_scoring 开启时）使用
-    probe_quality: AtomicU64,              // 探针质量（0~1，存 f64 bits）
-    probe_quality_updated_secs: AtomicU64, // 探针质量最后更新时间（秒）
+    // 连续探针质量：仅相对归一化评分（enable_relative_scoring 开启时）使用。
+    // 上下行必须分开存：Brutal 拥塞控制会主动制造下行丢包，两向质量能差一个数量级，
+    // 合成一个标量会让后到的那份报告覆盖掉另一向。
+    //
+    // 上报时间也独立于 quic_*_last_update_secs：后者是分数衰减的锚点，penalize()
+    // 的 reset_scores 会把它刷成当前时间，用它判断"质量是否新鲜"会把旧质量当成新样本。
+    probe_quality_up: AtomicU64,      // 上行探针质量（0~1，存 f64 bits）
+    probe_quality_up_secs: AtomicU64, // 上行质量最后上报时间（秒）
+    probe_quality_down: AtomicU64,    // 下行探针质量（0~1，存 f64 bits）
+    probe_quality_down_secs: AtomicU64, // 下行质量最后上报时间（秒）
 }
 
 impl Upstream {
@@ -238,8 +245,10 @@ impl Upstream {
             unmeasured_cap: AtomicU32::new(UNMEASURED_SCORE_CAP),
             throughput_rate_mibs: AtomicU64::new(0),
             throughput_updated_secs: AtomicU64::new(0),
-            probe_quality: AtomicU64::new(0),
-            probe_quality_updated_secs: AtomicU64::new(0),
+            probe_quality_up: AtomicU64::new(0),
+            probe_quality_up_secs: AtomicU64::new(0),
+            probe_quality_down: AtomicU64::new(0),
+            probe_quality_down_secs: AtomicU64::new(0),
         })
     }
 
@@ -552,23 +561,27 @@ impl Upstream {
         }
     }
 
-    /// 记录探针连续质量（0~1），并刷新对应方向的最后更新时间。
-    /// 相对评分模式下由 run_relative_score_task 消费，替代绝对分段评分。
+    /// 记录单方向的探针连续质量（0~1），并刷新该方向的最后更新时间。
+    /// 相对评分模式下由 rescore_round 消费，替代绝对分段评分。
+    ///
+    /// 质量按方向分开存：ShadowQUIC 的 Brutal 拥塞控制会主动制造下行丢包，
+    /// 上行可能 0% 丢包而下行 40%，混成一个标量等于让后到的报告吃掉另一向。
     pub fn set_probe_quality(&self, q: f64, link: Option<&str>) {
-        store_f64(&self.probe_quality, q);
         let now = now_secs();
         match link {
             Some("downlink") => {
+                store_f64(&self.probe_quality_down, q);
+                self.probe_quality_down_secs.store(now, Ordering::Relaxed);
                 self.quic_downlink_last_update_secs
                     .store(now, Ordering::Relaxed);
             }
             _ => {
+                store_f64(&self.probe_quality_up, q);
+                self.probe_quality_up_secs.store(now, Ordering::Relaxed);
                 self.quic_uplink_last_update_secs
                     .store(now, Ordering::Relaxed);
             }
         }
-        self.probe_quality_updated_secs
-            .store(now, Ordering::Relaxed);
     }
 
     /// 业务建连失败后的惩罚：分数打回基础分，并进入冷却期。
@@ -1773,8 +1786,10 @@ pub async fn run_relative_score_task(state: Arc<AppState>, cancel: CancellationT
 
     // 每组 max 的 EMA，跨周期持久，避免瞬时抖动。
     // 归一化必须按组做：pick 是按 group 取候选池的，全局 max 会把弱组整组压扁。
+    // 上下行各一份：两向量纲不同（下行丢包里含 Brutal 自造的丢包），不能共用 max。
     let mut max_rate_ema: HashMap<String, f64> = HashMap::new();
-    let mut max_q_ema: HashMap<String, f64> = HashMap::new();
+    let mut max_q_up_ema: HashMap<String, f64> = HashMap::new();
+    let mut max_q_down_ema: HashMap<String, f64> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -1788,106 +1803,140 @@ pub async fn run_relative_score_task(state: Arc<AppState>, cancel: CancellationT
 
         let now = now_secs();
         let ups: Vec<Arc<Upstream>> = state.upstreams.iter().cloned().collect();
+        rescore_round(
+            &ups,
+            now,
+            stale_secs,
+            &mut max_rate_ema,
+            &mut max_q_up_ema,
+            &mut max_q_down_ema,
+        );
+    }
+}
 
-        // 1. 收集快照。None 表示本轮没有新鲜样本，与"样本值恰好为 0"是两回事。
-        struct Snap {
-            up: Arc<Upstream>,
-            rate: Option<f64>,
-            q: Option<f64>,
-        }
-        let mut snaps: Vec<Snap> = Vec::with_capacity(ups.len());
-        for up in &ups {
-            let rate_last = up.throughput_updated_secs.load(Ordering::Relaxed);
-            let rate = (rate_last > 0 && now.saturating_sub(rate_last) < stale_secs)
-                .then(|| load_f64(&up.throughput_rate_mibs));
-            let q_last = up.probe_quality_updated_secs.load(Ordering::Relaxed);
-            let q = (q_last > 0 && now.saturating_sub(q_last) < stale_secs)
-                .then(|| load_f64(&up.probe_quality));
-            snaps.push(Snap {
-                up: Arc::clone(up),
-                rate,
-                q,
-            });
-        }
+/// 一轮相对归一化：统计各组样本 max 的 EMA，把速率与上下行探针质量分别归一化写入
+/// 分数，最后给零吞吐证据的链路按组定上限。
+///
+/// 从 `run_relative_score_task` 拆出来是为了能脱离 AppState 单测这一轮的完整语义。
+fn rescore_round(
+    ups: &[Arc<Upstream>],
+    now: u64,
+    stale_secs: u64,
+    max_rate_ema: &mut HashMap<String, f64>,
+    max_q_up_ema: &mut HashMap<String, f64>,
+    max_q_down_ema: &mut HashMap<String, f64>,
+) {
+    // 1. 收集快照。None 表示本轮没有新鲜样本，与"样本值恰好为 0"是两回事。
+    struct Snap<'a> {
+        up: &'a Arc<Upstream>,
+        rate: Option<f64>,
+        q_up: Option<f64>,
+        q_down: Option<f64>,
+    }
+    let is_fresh = |last: u64| last > 0 && now.saturating_sub(last) < stale_secs;
+    let snaps: Vec<Snap> = ups
+        .iter()
+        .map(|up| Snap {
+            up,
+            rate: is_fresh(up.throughput_updated_secs.load(Ordering::Relaxed))
+                .then(|| load_f64(&up.throughput_rate_mibs)),
+            q_up: is_fresh(up.probe_quality_up_secs.load(Ordering::Relaxed))
+                .then(|| load_f64(&up.probe_quality_up)),
+            q_down: is_fresh(up.probe_quality_down_secs.load(Ordering::Relaxed))
+                .then(|| load_f64(&up.probe_quality_down)),
+        })
+        .collect();
 
-        // 2. 统计本轮各组 max，再对每组的 max 做 EMA
-        let mut cur_max: HashMap<&str, (f64, f64)> = HashMap::new();
-        for s in &snaps {
-            for g in &s.up.groups {
-                let e = cur_max.entry(g.as_str()).or_insert((0.0, 0.0));
-                if let Some(rate) = s.rate {
-                    e.0 = e.0.max(rate);
-                }
-                if let Some(q) = s.q {
-                    e.1 = e.1.max(q);
-                }
+    // 2. 统计本轮各组 max，再对每组的 max 做 EMA
+    #[derive(Default, Clone, Copy)]
+    struct GroupMax {
+        rate: f64,
+        q_up: f64,
+        q_down: f64,
+    }
+    let mut cur_max: HashMap<&str, GroupMax> = HashMap::new();
+    for s in &snaps {
+        for g in &s.up.groups {
+            let e = cur_max.entry(g.as_str()).or_default();
+            if let Some(v) = s.rate {
+                e.rate = e.rate.max(v);
+            }
+            if let Some(v) = s.q_up {
+                e.q_up = e.q_up.max(v);
+            }
+            if let Some(v) = s.q_down {
+                e.q_down = e.q_down.max(v);
             }
         }
-        for (g, (rate, q)) in &cur_max {
-            update_group_max_ema(&mut max_rate_ema, g, *rate);
-            update_group_max_ema(&mut max_q_ema, g, *q);
+    }
+    for (g, m) in &cur_max {
+        update_group_max_ema(max_rate_ema, g, m.rate);
+        update_group_max_ema(max_q_up_ema, g, m.q_up);
+        update_group_max_ema(max_q_down_ema, g, m.q_down);
+    }
+
+    // 3. 写入相对分。某个方向本轮没有新鲜样本就不写，保留上一次实测值。
+    for snap in &snaps {
+        let up = snap.up;
+
+        if let Some(rel) = snap.q_up.and_then(|q| {
+            avg_relative_over_groups(&up.groups, |g| {
+                max_q_up_ema.get(g).map(|max| relative_score(q, *max))
+            })
+        }) {
+            up.quic_uplink_score.store(rel, Ordering::Relaxed);
+        }
+        if let Some(rel) = snap.q_down.and_then(|q| {
+            avg_relative_over_groups(&up.groups, |g| {
+                max_q_down_ema.get(g).map(|max| relative_score(q, *max))
+            })
+        }) {
+            up.quic_downlink_score.store(rel, Ordering::Relaxed);
         }
 
-        // 3. 写入相对分
-        for snap in &snaps {
-            let up = &snap.up;
-
-            let rel_quic = snap.q.and_then(|q| {
-                avg_relative_over_groups(&up.groups, |g| {
-                    max_q_ema.get(g).map(|max| relative_score(q, *max))
-                })
-            });
-            if let Some(rel) = rel_quic {
-                up.quic_uplink_score.store(rel, Ordering::Relaxed);
-                up.quic_downlink_score.store(rel, Ordering::Relaxed);
-            }
-
-            let rel_tcp = snap.rate.and_then(|rate| {
-                avg_relative_over_groups(&up.groups, |g| {
-                    max_rate_ema.get(g).map(|max| relative_score(rate, *max))
-                })
-            });
-            if let Some(new) =
-                next_tcp_score(up.tcp_score_raw(), up.tcp_score_initialized(), rel_tcp)
-            {
-                up.tcp_score.store(new, Ordering::Relaxed);
-                up.tcp_score_initialized.store(true, Ordering::Relaxed);
-            }
-            // 本轮无样本时保留上一次实测值：不再写"乐观先验"，也不向 0 衰减。
-            // 没有证据的链路保持未初始化，由 pick_score_based 的探索逻辑取样。
+        let rel_tcp = snap.rate.and_then(|rate| {
+            avg_relative_over_groups(&up.groups, |g| {
+                max_rate_ema.get(g).map(|max| relative_score(rate, *max))
+            })
+        });
+        if let Some(new) = next_tcp_score(up.tcp_score_raw(), up.tcp_score_initialized(), rel_tcp) {
+            up.tcp_score.store(new, Ordering::Relaxed);
+            up.tcp_score_initialized.store(true, Ordering::Relaxed);
         }
+        // 本轮无样本时保留上一次实测值：不再写"乐观先验"，也不向 0 衰减。
+        // 没有证据的链路保持未初始化，由 pick_score_based 的探索逻辑取样。
+    }
 
-        // 4. 按组给"零吞吐证据"的链路定上限
-        let mut best_measured: HashMap<&str, u32> = HashMap::new();
-        for s in &snaps {
-            if !s.up.tcp_score_initialized() {
-                continue;
-            }
-            let sc = s.up.score_at(now);
-            for g in &s.up.groups {
-                let e = best_measured.entry(g.as_str()).or_insert(0);
-                *e = (*e).max(sc);
-            }
+    // 4. 按组给"零吞吐证据"的链路定上限
+    let mut best_measured: HashMap<&str, u32> = HashMap::new();
+    for s in &snaps {
+        if !s.up.tcp_score_initialized() {
+            continue;
         }
-        for s in &snaps {
-            if s.up.tcp_score_initialized() {
-                continue;
-            }
-            // 多组链路取最保守的那个上限：只要它在任一有实测样本的组里，
-            // 都不该压过该组的实测链路。已知取舍：它在"全未测组"里也会被这个
-            // 较小的上限压住，权重低于该组内纯属本组的零样本链路；反之若取较大
-            // 值，则会在这条链路的实测组里超配。单标量存不下两组不同的cap，
-            // 需要按组存就得上 Map，代价是把 effective_score 变成依赖 group 的
-            // 调用，pick 热路径与分数表都得跟着改。
-            let cap =
-                s.up.groups
-                    .iter()
-                    .filter_map(|g| best_measured.get(g.as_str()).copied())
-                    .map(|best| unmeasured_cap_for(Some(best)))
-                    .min()
-                    .unwrap_or(UNMEASURED_SCORE_CAP);
-            s.up.unmeasured_cap.store(cap, Ordering::Relaxed);
+        let sc = s.up.score_at(now);
+        for g in &s.up.groups {
+            let e = best_measured.entry(g.as_str()).or_insert(0);
+            *e = (*e).max(sc);
         }
+    }
+    for s in &snaps {
+        if s.up.tcp_score_initialized() {
+            continue;
+        }
+        // 多组链路取最保守的那个上限：只要它在任一有实测样本的组里，
+        // 都不该压过该组的实测链路。已知取舍：它在"全未测组"里也会被这个
+        // 较小的上限压住，权重低于该组内纯属本组的零样本链路；反之若取较大
+        // 值，则会在这条链路的实测组里超配。单标量存不下两组不同的cap，
+        // 需要按组存就得上 Map，代价是把 effective_score 变成依赖 group 的
+        // 调用，pick 热路径与分数表都得跟着改。
+        let cap =
+            s.up.groups
+                .iter()
+                .filter_map(|g| best_measured.get(g.as_str()).copied())
+                .map(|best| unmeasured_cap_for(Some(best)))
+                .min()
+                .unwrap_or(UNMEASURED_SCORE_CAP);
+        s.up.unmeasured_cap.store(cap, Ordering::Relaxed);
     }
 }
 
@@ -3722,5 +3771,209 @@ mod tests {
         // 相对评分与绝对量纲无关：1 MiB/s 与 500 MiB/s 两种网络，
         // 只要比值相同，相对分相同（解决阈值固化问题）。
         assert_eq!(relative_score(1.0, 2.0), relative_score(500.0, 1000.0));
+    }
+
+    // ---------- 相对归一化的上下行分离 ----------
+
+    #[test]
+    fn set_probe_quality_keeps_directions_separate() {
+        let up = Upstream::new(
+            "u",
+            "127.0.0.1:1".parse().unwrap(),
+            vec!["g".to_string()],
+            1.0,
+        );
+        up.set_probe_quality(0.9, Some("uplink"));
+        up.set_probe_quality(0.1, Some("downlink"));
+        assert!((load_f64(&up.probe_quality_up) - 0.9).abs() < 1e-9);
+        assert!((load_f64(&up.probe_quality_down) - 0.1).abs() < 1e-9);
+
+        // 再报一次下行，上行质量不得被覆盖
+        up.set_probe_quality(0.3, Some("downlink"));
+        assert!((load_f64(&up.probe_quality_up) - 0.9).abs() < 1e-9);
+        assert!((load_f64(&up.probe_quality_down) - 0.3).abs() < 1e-9);
+
+        // 缺 link 字段的旧报告按上行处理，同样不影响下行
+        up.set_probe_quality(0.5, None);
+        assert!((load_f64(&up.probe_quality_up) - 0.5).abs() < 1e-9);
+        assert!((load_f64(&up.probe_quality_down) - 0.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rescore_round_normalizes_directions_separately() {
+        let now = now_secs();
+        let a = Upstream::new(
+            "a",
+            "127.0.0.1:1".parse().unwrap(),
+            vec!["g".to_string()],
+            1.0,
+        );
+        let b = Upstream::new(
+            "b",
+            "127.0.0.1:2".parse().unwrap(),
+            vec!["g".to_string()],
+            1.0,
+        );
+
+        // 速率：a 是 b 的两倍
+        for (up, rate) in [(&a, 2.0), (&b, 1.0)] {
+            store_f64(&up.throughput_rate_mibs, rate);
+            up.throughput_updated_secs.store(now, Ordering::Relaxed);
+        }
+        // 上行 a 好于 b，下行反过来 b 好于 a——单标量存不下这种信息
+        a.set_probe_quality(0.4, Some("uplink"));
+        a.set_probe_quality(0.01, Some("downlink"));
+        b.set_probe_quality(0.2, Some("uplink"));
+        b.set_probe_quality(0.02, Some("downlink"));
+
+        let mut rate_ema = HashMap::new();
+        let mut up_ema = HashMap::new();
+        let mut down_ema = HashMap::new();
+        rescore_round(
+            &[Arc::clone(&a), Arc::clone(&b)],
+            now,
+            180,
+            &mut rate_ema,
+            &mut up_ema,
+            &mut down_ema,
+        );
+
+        assert_eq!(a.tcp_score_raw(), 1000);
+        assert_eq!(b.tcp_score_raw(), 500);
+        assert_eq!(a.quic_uplink_score_raw(), 1000);
+        assert_eq!(b.quic_uplink_score_raw(), 500);
+        assert_eq!(b.quic_downlink_score_raw(), 1000);
+        assert_eq!(a.quic_downlink_score_raw(), 500);
+    }
+
+    /// 新鲜度也按方向独立判断：上行有新鲜样本、下行样本过期时只更新上行。
+    /// 这是"两向都新鲜"与"两向都过期"之间的混合场景，最容易写成共用一份新鲜度。
+    #[test]
+    fn rescore_round_updates_only_the_fresh_direction() {
+        let now = now_secs();
+        let a = Upstream::new(
+            "a",
+            "127.0.0.1:1".parse().unwrap(),
+            vec!["g".to_string()],
+            1.0,
+        );
+        let b = Upstream::new(
+            "b",
+            "127.0.0.1:2".parse().unwrap(),
+            vec!["g".to_string()],
+            1.0,
+        );
+
+        // 上行：两条都新鲜，a 是 b 的两倍
+        a.set_probe_quality(0.4, Some("uplink"));
+        b.set_probe_quality(0.2, Some("uplink"));
+        // 下行：只有 a 报过，且已超出过期阈值；b 从未报过
+        a.set_probe_quality(0.05, Some("downlink"));
+        a.probe_quality_down_secs
+            .store(now.saturating_sub(10_000), Ordering::Relaxed);
+        // 给原来两向下行分一个可辨识的值，便于断言"没被写"
+        a.quic_downlink_score.store(111, Ordering::Relaxed);
+        b.quic_downlink_score.store(222, Ordering::Relaxed);
+
+        let mut rate_ema = HashMap::new();
+        let mut up_ema = HashMap::new();
+        let mut down_ema = HashMap::new();
+        rescore_round(
+            &[Arc::clone(&a), Arc::clone(&b)],
+            now,
+            180,
+            &mut rate_ema,
+            &mut up_ema,
+            &mut down_ema,
+        );
+
+        assert_eq!(a.quic_uplink_score_raw(), 1000);
+        assert_eq!(b.quic_uplink_score_raw(), 500);
+        assert_eq!(a.quic_downlink_score_raw(), 111, "过期的下行样本不得写入");
+        assert_eq!(b.quic_downlink_score_raw(), 222, "无样本的下行不得写入");
+    }
+
+    /// 惩罚会把 quic 分数与衰减时间戳一起重置，但"质量是否新鲜"必须看上报时间：
+    /// 否则一份几小时前的质量会被当成新样本，立刻把分数写回相对值。
+    #[test]
+    fn penalize_does_not_make_stale_quality_fresh() {
+        let now = now_secs();
+        let up = Upstream::new(
+            "u",
+            "127.0.0.1:1".parse().unwrap(),
+            vec!["g".to_string()],
+            1.0,
+        );
+        up.set_probe_quality(0.5, Some("uplink"));
+        up.probe_quality_up_secs
+            .store(now.saturating_sub(10_000), Ordering::Relaxed);
+
+        up.penalize_at(mono_ms());
+        let before = (up.quic_uplink_score_raw(), up.quic_downlink_score_raw());
+
+        let mut rate_ema = HashMap::new();
+        let mut up_ema = HashMap::new();
+        let mut down_ema = HashMap::new();
+        rescore_round(
+            &[Arc::clone(&up)],
+            now,
+            180,
+            &mut rate_ema,
+            &mut up_ema,
+            &mut down_ema,
+        );
+
+        assert_eq!(
+            (up.quic_uplink_score_raw(), up.quic_downlink_score_raw()),
+            before,
+            "过期的质量上报不得被当成新样本"
+        );
+    }
+
+    #[test]
+    fn rescore_round_keeps_old_scores_and_caps_unmeasured() {
+        let now = now_secs();
+        let measured = Upstream::new(
+            "m",
+            "127.0.0.1:1".parse().unwrap(),
+            vec!["g".to_string()],
+            1.0,
+        );
+        let never = Upstream::new(
+            "n",
+            "127.0.0.1:2".parse().unwrap(),
+            vec!["g".to_string()],
+            1.0,
+        );
+
+        // 有过实测，但速率与探针样本都已过期（时间戳保持 0 / 未写入）
+        measured.tcp_score.store(600, Ordering::Relaxed);
+        measured
+            .tcp_score_initialized
+            .store(true, Ordering::Relaxed);
+        measured.quic_uplink_score.store(300, Ordering::Relaxed);
+        measured.quic_downlink_score.store(200, Ordering::Relaxed);
+
+        let mut rate_ema = HashMap::new();
+        let mut up_ema = HashMap::new();
+        let mut down_ema = HashMap::new();
+        rescore_round(
+            &[Arc::clone(&measured), Arc::clone(&never)],
+            now,
+            180,
+            &mut rate_ema,
+            &mut up_ema,
+            &mut down_ema,
+        );
+
+        // 无新鲜样本：保留旧值，不向 0 衰减
+        assert_eq!(measured.tcp_score_raw(), 600);
+        assert_eq!(measured.quic_uplink_score_raw(), 300);
+        assert_eq!(measured.quic_downlink_score_raw(), 200);
+
+        // 零吞吐证据链路的上限 = 组内最佳实测分 / 3
+        assert_eq!(never.unmeasured_cap.load(Ordering::Relaxed), 200);
+        assert!(!never.tcp_score_initialized());
+        assert_eq!(never.tcp_score_raw(), DEFAULT_SCORE);
     }
 }
