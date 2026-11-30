@@ -1099,10 +1099,7 @@ fn collect_unknown_array_table_keys(
 /// 对 `unknown_config_keys` 的结果逐条告警。启动与热重载时各调用一次。
 pub fn warn_unknown_config_keys(config_str: &str, config: &Config) {
     for key in unknown_config_keys(config_str, config) {
-        warn!(
-            key = %key,
-            "unknown config key ignored; check spelling against docs/配置.md"
-        );
+        warn!(key = %key, "unknown config key, ignoring");
     }
 }
 
