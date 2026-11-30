@@ -303,6 +303,11 @@ pub struct AppState {
     direct_cache: DirectCache,
     route_cache_ttl: Duration,
     upstream_cache: UpstreamCache,
+    /// 测试用可控时钟：(基准 Instant, 毫秒偏移)。`None` 时用 `Instant::now()`。
+    /// 缓存 TTL 的比较全部走 `cache_now()`，这样"命中是否续期"这类时序断言不必
+    /// 依赖墙钟，生产侧又保留 Instant 的单调性与亚秒精度。
+    #[cfg(test)]
+    cache_clock: Option<(Instant, Arc<std::sync::atomic::AtomicU64>)>,
     #[cfg(feature = "geosite")]
     #[allow(dead_code)]
     pub geosite: Option<Arc<GeositeIndex>>,
@@ -430,6 +435,17 @@ fn compiled_geosite_contains(compiled: &CompiledGeosite, tag: &str, domain: &str
 }
 
 impl AppState {
+    /// 路由缓存的当前时刻。测试可通过 `for_test_with_cache_clock` 注入基准 + 偏移，
+    /// 生产侧直接用 `Instant::now()`：单调、含亚秒精度，不受系统校时影响。
+    fn cache_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some((base, offset)) = &self.cache_clock {
+            let ms = offset.load(std::sync::atomic::Ordering::Relaxed);
+            return base.checked_add(Duration::from_millis(ms)).unwrap_or(*base);
+        }
+        Instant::now()
+    }
+
     /// geosite 是否需要域名 sniff
     pub fn need_geosite_sniff(&self) -> bool {
         // force_direct_domains / force_socks5_domains 也需要域名才能匹配
@@ -565,7 +581,7 @@ impl AppState {
         if cache_active {
             let key = (ip, normalized.clone());
             if let Some(entry) = self.direct_cache.get(&key) {
-                if entry.1.elapsed() < self.route_cache_ttl {
+                if self.cache_now().saturating_duration_since(entry.1) < self.route_cache_ttl {
                     return entry.0;
                 }
                 drop(entry);
@@ -605,10 +621,12 @@ impl AppState {
     fn direct_cache_insert_with_key(&self, ip: IpAddr, normalized: Option<String>, direct: bool) {
         if self.direct_cache.len() >= self.config.route_cache_max {
             let ttl = self.route_cache_ttl;
-            self.direct_cache.retain(|_, v| v.1.elapsed() < ttl);
+            let now = self.cache_now();
+            self.direct_cache
+                .retain(|_, v| now.saturating_duration_since(v.1) < ttl);
         }
         self.direct_cache
-            .insert((ip, normalized), (direct, Instant::now()));
+            .insert((ip, normalized), (direct, self.cache_now()));
     }
 
     pub fn get_cached_upstream(
@@ -622,7 +640,7 @@ impl AppState {
         }
         let key = (client_ip, target_ip, normalize_domain(domain));
         if let Some(entry) = self.upstream_cache.get(&key) {
-            if entry.1.elapsed() < self.route_cache_ttl {
+            if self.cache_now().saturating_duration_since(entry.1) < self.route_cache_ttl {
                 return Some(Arc::clone(&entry.0));
             }
             drop(entry);
@@ -643,11 +661,13 @@ impl AppState {
         }
         if self.upstream_cache.len() >= self.config.route_cache_max {
             let ttl = self.route_cache_ttl;
-            self.upstream_cache.retain(|_, v| v.1.elapsed() < ttl);
+            let now = self.cache_now();
+            self.upstream_cache
+                .retain(|_, v| now.saturating_duration_since(v.1) < ttl);
         }
         self.upstream_cache.insert(
             (client_ip, target_ip, normalize_domain(domain)),
-            (Arc::clone(up), Instant::now()),
+            (Arc::clone(up), self.cache_now()),
         );
     }
 
@@ -989,6 +1009,8 @@ impl AppState {
             direct_cache: DashMap::new(),
             route_cache_ttl,
             upstream_cache: DashMap::new(),
+            #[cfg(test)]
+            cache_clock: None,
             #[cfg(feature = "geosite")]
             geosite,
             #[cfg(feature = "geosite")]
@@ -1007,28 +1029,26 @@ impl AppState {
                 .spawn(|cancel| run_health_check_task(state, cancel));
         }
 
-        if !self.config.disable_upstream_score {
-            let relative = self.config.enable_relative_scoring;
-            let all_upstreams: Vec<Arc<Upstream>> = self.upstreams.iter().cloned().collect();
-            for up in &all_upstreams {
-                let up = Arc::clone(up);
-                self.upstream_scores
-                    .spawn(|cancel| up.run_score_task(relative, cancel));
-            }
+        let relative = self.config.enable_relative_scoring;
+        let all_upstreams: Vec<Arc<Upstream>> = self.upstreams.iter().cloned().collect();
+        for up in &all_upstreams {
+            let up = Arc::clone(up);
+            self.upstream_scores
+                .spawn(|cancel| up.run_score_task(relative, cancel));
+        }
 
-            // 相对评分模式：额外启动跨链路归一化任务，统一写入 tcp/quic 分数
-            if relative {
-                let state = Arc::clone(self);
-                self.relative_score
-                    .spawn(|cancel| run_relative_score_task(state, cancel));
-            }
+        // 相对评分模式：额外启动跨链路归一化任务，统一写入 tcp/quic 分数
+        if relative {
+            let state = Arc::clone(self);
+            self.relative_score
+                .spawn(|cancel| run_relative_score_task(state, cancel));
+        }
 
-            // 仅在 info 及以上级别启用且 interval > 0 时，启动分数打印任务
-            let interval_secs = self.config.upstream_score_printer_interval_secs;
-            if interval_secs > 0 && tracing::enabled!(tracing::Level::INFO) {
-                self.score_printer
-                    .spawn(|cancel| run_score_printer(all_upstreams, interval_secs, cancel));
-            }
+        // 仅在 info 及以上级别启用且 interval > 0 时，启动分数打印任务
+        let interval_secs = self.config.upstream_score_printer_interval_secs;
+        if interval_secs > 0 && tracing::enabled!(tracing::Level::INFO) {
+            self.score_printer
+                .spawn(|cancel| run_score_printer(all_upstreams, interval_secs, cancel));
         }
 
         let state = Arc::clone(self);
@@ -1253,12 +1273,82 @@ fn is_must_direct_local_ipv6(ip: Ipv6Addr) -> bool {
 }
 
 #[cfg(test)]
+impl AppState {
+    /// 供跨模块集成测试构造最小状态：配置从 TOML 解析，upstream 集合与 IP / 域名
+    /// 强制规则按生产路径构建。MMDB、geosite、sniffer 与客户端路由表留空，
+    /// 需要它们的用例请自行填充字段。
+    pub(crate) fn for_test(config_toml: &str) -> Self {
+        let config: Config = toml::from_str(config_toml).expect("invalid test config");
+
+        let direct_nets = parse_ip_net_list(&config.force_direct_ips).expect("force_direct_ips");
+        let socks5_nets = parse_ip_net_list(&config.force_socks5_ips).expect("force_socks5_ips");
+        let (force_direct_v4, force_direct_v6) = build_ip_tries(&direct_nets).unwrap();
+        let (force_socks5_v4, force_socks5_v6) = build_ip_tries(&socks5_nets).unwrap();
+
+        let upstreams = config.build_upstream_set().expect("test upstreams");
+        let route_cache_ttl = Duration::from_secs(config.route_cache_ttl_secs);
+        let udp = Arc::new(UdpRuntime::new(Duration::from_secs(
+            config.udp_session_timeout_secs,
+        )));
+        let proxy_mode = config.proxy_mode.as_u8();
+        let force_direct_domains = DomainSet::compile(&config.force_direct_domains);
+        let force_socks5_domains = DomainSet::compile(&config.force_socks5_domains);
+
+        Self {
+            mmdb: None,
+            config,
+            config_path: String::new(),
+            force_direct_v4,
+            force_direct_v6,
+            force_socks5_v4,
+            force_socks5_v6,
+            force_direct_domains,
+            force_socks5_domains,
+            sniffers: Vec::new(),
+            udp_sniffers: Vec::new(),
+            upstreams,
+            tcp_listeners: TaskGuard::new(),
+            udp_listeners: TaskGuard::new(),
+            port_forwards: TaskGuard::new(),
+            upstream_scores: TaskGuard::new(),
+            tcp_handlers: TaskGuard::new(),
+            health_check: TaskGuard::new(),
+            udp_gc: TaskGuard::new(),
+            score_printer: TaskGuard::new(),
+            relative_score: TaskGuard::new(),
+            runtime: Arc::new(AppRuntime {
+                proxy_mode: AtomicU8::new(proxy_mode),
+                udp,
+                client_routes: ClientIpRoutes::new(),
+                client_domain_routes: ClientDomainRoutes::new(),
+                client_dst_ip_routes: ClientDstIpRoutes::new(),
+            }),
+            direct_cache: DashMap::new(),
+            route_cache_ttl,
+            upstream_cache: DashMap::new(),
+            cache_clock: None,
+            #[cfg(feature = "geosite")]
+            geosite: None,
+            #[cfg(feature = "geosite")]
+            compiled_geosite: None,
+        }
+    }
+
+    /// 同 `for_test`，但把路由缓存的时钟交给调用方控制：`clock` 是从基准
+    /// `Instant` 起算的毫秒偏移。
+    pub(crate) fn for_test_with_cache_clock(
+        config_toml: &str,
+        clock: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        let mut state = Self::for_test(config_toml);
+        state.cache_clock = Some((Instant::now(), clock));
+        state
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{
-        QuicSniffMode, UpstreamConfig, default_half_close_timeout, default_tcp_nodelay,
-    };
-    use crate::upstream::Upstream;
     use std::net::IpAddr;
 
     #[test]
@@ -1311,123 +1401,16 @@ mod tests {
 
     // Helper to create a minimal AppState for should_direct tests
     fn minimal_app_state() -> AppState {
-        let upstream = Upstream::new(
-            "test",
-            "127.0.0.1:1080".parse().unwrap(),
-            vec!["default".to_string()],
-            1.0,
-        );
-        let upstreams = UpstreamSet::new(vec![upstream], 0, 70, 180, 0).unwrap();
-        let udp_runtime = Arc::new(UdpRuntime::new(Duration::from_secs(60)));
-        AppState {
-            mmdb: None,
-            config: Config {
-                direct_local_ip: true,
-                ..create_test_config()
-            },
-            config_path: String::new(),
-            force_direct_v4: Ipv4RTrieSet::new(),
-            force_direct_v6: Ipv6RTrieSet::new(),
-            force_socks5_v4: Ipv4RTrieSet::new(),
-            force_socks5_v6: Ipv6RTrieSet::new(),
-            force_direct_domains: DomainSet::default(),
-            force_socks5_domains: DomainSet::default(),
-            sniffers: vec![],
-            udp_sniffers: vec![],
-            upstreams,
-            tcp_listeners: TaskGuard::new(),
-            udp_listeners: TaskGuard::new(),
-            port_forwards: TaskGuard::new(),
-            upstream_scores: TaskGuard::new(),
-            tcp_handlers: TaskGuard::new(),
-            health_check: TaskGuard::new(),
-            udp_gc: TaskGuard::new(),
-            score_printer: TaskGuard::new(),
-            relative_score: TaskGuard::new(),
-            runtime: Arc::new(AppRuntime {
-                proxy_mode: AtomicU8::new(ProxyMode::Smart.as_u8()),
-                udp: udp_runtime,
-                client_routes: ClientIpRoutes::new(),
-                client_domain_routes: ClientDomainRoutes::new(),
-                client_dst_ip_routes: ClientDstIpRoutes::new(),
-            }),
-            direct_cache: DashMap::new(),
-            route_cache_ttl: Duration::from_secs(5),
-            upstream_cache: DashMap::new(),
-            #[cfg(feature = "geosite")]
-            geosite: None,
-            #[cfg(feature = "geosite")]
-            compiled_geosite: None,
-        }
-    }
+        AppState::for_test(
+            r#"
+listen = "127.0.0.1:10810"
+direct_local_ip = true
 
-    fn create_test_config() -> Config {
-        Config {
-            listen: "[::]:10810".into(),
-            udp: true,
-            socks5_user: None,
-            socks5_password: None,
-            fwmark: 2,
-            mmdb_path: None,
-            udp_session_timeout_secs: 120,
-            splice: false,
-            tcp_nodelay: default_tcp_nodelay(),
-            half_close_timeout: default_half_close_timeout(),
-            sniff_tls_sni: false,
-            sniff_http_host: false,
-            quic_sniff_mode: QuicSniffMode::None,
-            quic_sniff_pending_timeout_ms: 200,
-            socks5_udp_reply_watchdog_secs: 31,
-            tcp_peek_buffer_size: 32 * 1024,
-            tls_sniff_peek_len: 2048,
-            tls_sniff_max_len: 32 * 1024,
-            tls_sniff_max_retries: 5,
-            tls_sniff_wait_more_ms: 100,
-            tls_sniff_timeout_ms: 1000,
-            http_sniff_peek_len: 512,
-            http_sniff_max_len: 16 * 1024,
-            http_sniff_max_retries: 5,
-            http_sniff_wait_more_ms: 100,
-            http_sniff_timeout_ms: 1000,
-            log_level: None,
-            direct_countries: vec![],
-            force_direct_domains: vec![],
-            force_socks5_domains: vec![],
-            force_direct_ips: vec![],
-            force_socks5_ips: vec![],
-            force_direct_ips_file: None,
-            force_socks5_ips_file: None,
-            port_forward: vec![],
-            direct_local_ip: true,
-            upstream: vec![UpstreamConfig {
-                id: "test".into(),
-                addr: "127.0.0.1:1080".parse().unwrap(),
-                groups: None,
-                gain: 1.0,
-            }],
-            disable_upstream_score: false,
-            upstream_switch_tolerance: 0,
-            health_check_interval_secs: 0,
-            health_check_timeout_secs: 5,
-            health_check_fail_threshold: 2,
-            health_check_url: "cp.cloudflare.com".into(),
-            quic_weight: 40,
-            quic_stale_secs: 180,
-            enable_relative_scoring: false,
-            relative_rescore_interval_secs: 2,
-            upstream_score_printer_interval_secs: 0,
-            pick_stats_window_secs: 0,
-            proxy_mode: ProxyMode::default(),
-            geosite_path: None,
-            direct_geosite_tags: vec![],
-            proxy_geosite_tags: vec![],
-            client_routes: HashMap::new(),
-            client_domain_routes: HashMap::new(),
-            client_dst_ip_routes: HashMap::new(),
-            connect_timeout_secs: 20,
-            route_cache_ttl_secs: 5,
-            route_cache_max: 4096,
-        }
+[[upstream]]
+id = "test"
+addr = "127.0.0.1:1080"
+"#,
+        )
     }
 
     #[test]

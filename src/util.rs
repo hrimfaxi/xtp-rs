@@ -51,6 +51,18 @@ pub fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// 进程内单调毫秒数（自首次调用起算）。
+///
+/// 用于"必须精确计时"的场景（如业务失败的冷却期）：基于 `Instant`，不受系统
+/// 校时影响。评分与日志仍用 `now_secs()`（跨进程可读、可对时）。
+pub fn mono_ms() -> u64 {
+    use std::sync::OnceLock;
+    static BASE: OnceLock<std::time::Instant> = OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
 pub fn hex_encode(data: &[u8]) -> String {
     let mut s = String::with_capacity(data.len() * 2);
     for b in data.iter() {

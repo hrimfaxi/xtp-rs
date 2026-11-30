@@ -400,12 +400,13 @@ curl --socks5-hostname 127.0.0.1:20809 https://www.google.com -o /dev/null -w "%
 ### 6.5 xtp-rs 配置：把两条路放进同一个组
 
 ```toml
-# 动态评分总开关（false = 启用评分；true = 完全随机，失去竞争意义）
-disable_upstream_score = false
-
 # QUIC 探针（RTT/丢包/MTU）在总分中的权重，默认 40：TCP 吞吐 60% + QUIC 探针 40%
 # 想更倚重真实吞吐表现就调低（如 20），想更敏感于链路质量就调高
 quic_weight = 40
+
+# 想让这个组完全不看分数分配（原来的 disable_upstream_score 已移除）：
+# [upstream_group_strategy]
+# default = "least_conn"     # 或 random / rr / lru，见工作原理 5.6
 
 [[upstream]]
 id = "bbr_tunnel"
@@ -456,7 +457,6 @@ xtp-rs 给每条上游维护一个 0–1000 的动态分，来自两个信息源
 
 | 参数 | 默认 | 说明 |
 |------|------|------|
-| `disable_upstream_score` | `false` | true 则完全随机，竞争失效 |
 | `quic_weight` | `40` | QUIC 探针权重；大流量场景调低更倚重实测吞吐 |
 | `quic_stale_secs` | `180` | QUIC 探针分数过期阈值（秒），超期后线性衰减到最低分 10 |
 | `enable_relative_scoring` | `false` | 跨链路相对归一化评分，见 6.7 节 |
@@ -815,7 +815,6 @@ quic_sniff_mode = "besteffort"   # YouTube QUIC 分组的关键（第 8.4 节）
 tls_sniff_peek_len = 4096
 
 # ═══════════ 动态竞争（第 6 章）═══════════
-disable_upstream_score = false
 # enable_relative_scoring = true       # 相对归一化评分（6.7 节），多网络混搭或新上游即时参与竞争时开启
 # quic_weight = 40                     # 默认 40；想更倚重实测吞吐就调低
 # upstream_switch_tolerance = 100      # 分数接近时防横跳，按需

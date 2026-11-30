@@ -82,9 +82,7 @@ async fn try_connect_socks5_group(
                     error = format!("{:#}", e),
                     "upstream connect failed"
                 );
-                if !state.config.disable_upstream_score {
-                    up.penalize();
-                }
+                up.penalize();
                 failed.insert(up.id.clone());
             }
         }
@@ -257,21 +255,15 @@ async fn pick_and_connect(
     client_addr: &SocketAddr,
     orig_dst: SocketAddr,
     domain: Option<&str>,
+    group: &str,
     exclude: Option<&str>,
 ) -> Result<(TcpStream, Arc<Upstream>)> {
     trace!(
         client = %client_addr,
         orig_dst = %orig_dst,
         domain = ?domain,
-        "tcp upstream select"
-    );
-
-    let group = state.lookup_upstream_group(client_addr.ip(), orig_dst.ip(), domain);
-
-    trace!(
-        client = %client_addr,
         group = %group,
-        "tcp selected group"
+        "tcp upstream select"
     );
 
     let (s, up) = try_connect_socks5_group(target, state, group, exclude).await?;
@@ -346,7 +338,7 @@ pub async fn handle_tcp_connection(
     let target = decide_tcp_upstream_target(orig_dst, direct, domain.as_deref());
 
     // 4. 代理路径上选 upstream 分组
-    let (mut upstream, up) = match target {
+    let (mut upstream, up, use_cache, cache_hit) = match target {
         TcpUpstreamTarget::Direct(target_addr) => {
             let timeout = std::time::Duration::from_secs(state.config.connect_timeout_secs);
             let s = tokio::time::timeout(
@@ -355,14 +347,28 @@ pub async fn handle_tcp_connection(
             )
             .await
             .map_err(|_| anyhow!("direct connect timeout"))??;
-            (s, None)
+            (s, None, false, false)
         }
         _ => {
             let target_ip = orig_dst.ip();
-            // 尝试 upstream 缓存
-            if let Some(cached_up) =
-                state.get_cached_upstream(client_addr.ip(), target_ip, domain.as_deref())
-            {
+            // 分组解析提到缓存之前：缓存读写都要按该组的策略决定是否启用
+            let group = state.lookup_upstream_group(client_addr.ip(), target_ip, domain.as_deref());
+            let use_cache = state.upstreams.strategy_for(group).uses_route_cache();
+
+            // 尝试 upstream 缓存。命中也要过避让检查：否则刚建连失败、或刚被健康
+            // 检查判死的链路，还能在 route_cache_ttl_secs 窗口内继续被拨号。
+            let mut cached_up = use_cache
+                .then(|| state.get_cached_upstream(client_addr.ip(), target_ip, domain.as_deref()))
+                .flatten();
+            if cached_up.as_ref().is_some_and(|up| up.is_penalized()) {
+                let up = cached_up.take().expect("checked above");
+                debug!(
+                    upstream_id = %up.id,
+                    "cached upstream is penalized, re-pick"
+                );
+                state.remove_cached_upstream(client_addr.ip(), target_ip, domain.as_deref());
+            }
+            if let Some(cached_up) = cached_up {
                 match connect_tcp_upstream(
                     &target,
                     cached_up.addr,
@@ -381,7 +387,7 @@ pub async fn handle_tcp_connection(
                             target = %orig_dst,
                             "cached upstream"
                         );
-                        (s, Some(cached_up))
+                        (s, Some(cached_up), use_cache, true)
                     }
                     Err(e) => {
                         warn!(
@@ -394,19 +400,18 @@ pub async fn handle_tcp_connection(
                             target_ip,
                             domain.as_deref(),
                         );
-                        if !state.config.disable_upstream_score {
-                            cached_up.penalize();
-                        }
+                        cached_up.penalize();
                         let (s, up) = pick_and_connect(
                             &target,
                             &state,
                             &client_addr,
                             orig_dst,
                             domain.as_deref(),
+                            group,
                             Some(&cached_up.id),
                         )
                         .await?;
-                        (s, Some(up))
+                        (s, Some(up), use_cache, false)
                     }
                 }
             } else {
@@ -416,16 +421,22 @@ pub async fn handle_tcp_connection(
                     &client_addr,
                     orig_dst,
                     domain.as_deref(),
+                    group,
                     None,
                 )
                 .await?;
-                (s, Some(up))
+                (s, Some(up), use_cache, false)
             }
         }
     };
 
-    // 缓存 upstream 选择
-    if let Some(ref up) = up {
+    // 缓存 upstream 选择：仅依赖分数的策略保留 per-target 亲和。
+    // 命中不回写：TTL 从最后一次重新选路开始计。否则持续有连接的目标会被每次
+    // 命中续期，永远不再重新比较分数，缓存等于把策略彻底关掉。
+    if use_cache
+        && !cache_hit
+        && let Some(ref up) = up
+    {
         state.cache_upstream(client_addr.ip(), orig_dst.ip(), domain.as_deref(), up);
     }
 
@@ -689,6 +700,432 @@ mod tests {
     // `back`，relay 侧 accept 出来的就是出站 socket。
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // ===== 连接登记：走真实 handler 的集成测试 =====
+    //
+    // least_conn 依赖 track() 的登记与 ConnToken 的存活期。直接调 track() 的单测
+    // 证明不了生产路径仍会登记连接，这里用一个假 SOCKS5 上游跑一遍
+    // handle_tcp_connection，验证建连 + 回显期间计数为 1、连接结束后归零。
+    //
+    // 配置里 fwmark = 0：SO_MARK 需要 CAP_NET_ADMIN，测试进程通常没有。
+
+    /// 极简 SOCKS5 服务端：no-auth 握手 → CONNECT 成功 → 之后原样回显。
+    async fn spawn_fake_socks5() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = serve_fake_socks5(&mut sock).await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// 同上，并统计被拨号次数：用于验证"缓存命中不再拨号已避让的上游"。
+    async fn spawn_counting_fake_socks5() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let _ = serve_fake_socks5(&mut sock).await;
+                });
+            }
+        });
+        (addr, hits)
+    }
+
+    async fn serve_fake_socks5(sock: &mut TcpStream) -> std::io::Result<()> {
+        // 握手：VER NMETHODS METHODS...
+        let mut head = [0u8; 2];
+        sock.read_exact(&mut head).await?;
+        let mut methods = vec![0u8; head[1] as usize];
+        sock.read_exact(&mut methods).await?;
+        sock.write_all(&[0x05, 0x00]).await?; // no-auth
+
+        // 请求：VER CMD RSV ATYP ADDR PORT
+        let mut req = [0u8; 4];
+        sock.read_exact(&mut req).await?;
+        match req[3] {
+            0x01 => {
+                let mut rest = [0u8; 6]; // IPv4 + port
+                sock.read_exact(&mut rest).await?;
+            }
+            0x04 => {
+                let mut rest = [0u8; 18]; // IPv6 + port
+                sock.read_exact(&mut rest).await?;
+            }
+            0x03 => {
+                let mut len = [0u8; 1];
+                sock.read_exact(&mut len).await?;
+                let mut rest = vec![0u8; len[0] as usize + 2];
+                sock.read_exact(&mut rest).await?;
+            }
+            _ => return Ok(()),
+        }
+        sock.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await?;
+
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = sock.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            sock.write_all(&buf[..n]).await?;
+        }
+    }
+
+    #[tokio::test]
+    async fn least_conn_registers_production_connections() {
+        let socks_addr = spawn_fake_socks5().await;
+        let config = format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+force_socks5_ips = ["1.2.3.4"]
+
+[upstream_group_strategy]
+default = "least_conn"
+
+[[upstream]]
+id = "u1"
+addr = "{socks_addr}"
+"#
+        );
+        let state = Arc::new(AppState::for_test(&config));
+        let up = state.upstreams.find_by_id("u1").expect("upstream u1");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front = listener.local_addr().unwrap();
+        let handler = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                let (client, peer) = listener.accept().await.unwrap();
+                handle_tcp_connection(client, peer, "1.2.3.4:80".parse().unwrap(), state).await
+            }
+        });
+
+        let mut client = TcpStream::connect(front).await.unwrap();
+        // 握手与回显阶段也要有超时：否则假上游若卡在握手，测试会一直挂在
+        // read_exact 上，永远走不到下面的 5 秒等待。
+        let echoed = tokio::time::timeout(Duration::from_secs(5), async {
+            client.write_all(b"ping").await.unwrap();
+            let mut got = [0u8; 4];
+            client.read_exact(&mut got).await.unwrap();
+            got
+        })
+        .await
+        .expect("SOCKS5 握手或回显超时");
+        assert_eq!(&echoed, b"ping", "relay 应把数据经假 SOCKS5 上游回显");
+
+        assert_eq!(
+            up.active_conns(),
+            1,
+            "生产连接路径必须登记连接，least_conn 才有负载可依据"
+        );
+
+        drop(client);
+        let handled = tokio::time::timeout(Duration::from_secs(5), handler)
+            .await
+            .expect("handler 未在超时内结束")
+            .expect("handler panic");
+        assert!(handled.is_ok(), "handler 返回错误: {handled:?}");
+        assert_eq!(up.active_conns(), 0, "连接结束后应归还计数");
+    }
+
+    /// 连一次前端、发 ping、收 4 字节回显。
+    async fn echo_once(front: SocketAddr) -> Vec<u8> {
+        let mut client = TcpStream::connect(front).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let mut got = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut got))
+            .await
+            .expect("回显超时")
+            .unwrap();
+        got.to_vec()
+    }
+
+    /// 起一个前端监听：接受 `n` 条连接，每条各跑一个 `handle_tcp_connection`。
+    async fn spawn_tcp_handler(
+        state: &Arc<AppState>,
+        n: usize,
+        orig_dst: SocketAddr,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front = listener.local_addr().unwrap();
+        let st = Arc::clone(state);
+        let handle = tokio::spawn(async move {
+            for _ in 0..n {
+                let (client, peer) = listener.accept().await.unwrap();
+                let st = Arc::clone(&st);
+                tokio::spawn(async move {
+                    let _ = handle_tcp_connection(client, peer, orig_dst, st).await;
+                });
+            }
+        });
+        (front, handle)
+    }
+
+    /// 两条假上游 + 指定策略 + 长 TTL 的配置文本。
+    fn two_upstream_config(
+        addr1: SocketAddr,
+        addr2: SocketAddr,
+        strategy: &str,
+        gain1: f64,
+    ) -> String {
+        two_upstream_config_with_ttl(addr1, addr2, strategy, gain1, 60)
+    }
+
+    fn two_upstream_config_with_ttl(
+        addr1: SocketAddr,
+        addr2: SocketAddr,
+        strategy: &str,
+        gain1: f64,
+        ttl_secs: u64,
+    ) -> String {
+        format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+route_cache_ttl_secs = {ttl_secs}
+force_socks5_ips = ["1.2.3.4"]
+
+[upstream_group_strategy]
+default = "{strategy}"
+
+[[upstream]]
+id = "u1"
+addr = "{addr1}"
+gain = {gain1}
+
+[[upstream]]
+id = "u2"
+addr = "{addr2}"
+"#
+        )
+    }
+
+    #[tokio::test]
+    async fn cached_upstream_respects_penalty() {
+        use std::sync::atomic::Ordering;
+
+        let (addr1, hits1) = spawn_counting_fake_socks5().await;
+        let (addr2, hits2) = spawn_counting_fake_socks5().await;
+        // best + gain=3：u1 分数确定性地最高，缓存路径才会被走到
+        let state = Arc::new(AppState::for_test(&two_upstream_config(
+            addr1, addr2, "best", 3.0,
+        )));
+        let u1 = state.upstreams.find_by_id("u1").expect("upstream u1");
+        let u2 = state.upstreams.find_by_id("u2").expect("upstream u2");
+        // 标记为已测量：否则 5% 的未测量链路探索会先于比分，选路结果不稳定
+        u1.mark_measured_for_test();
+        u2.mark_measured_for_test();
+
+        let (front, server) = spawn_tcp_handler(&state, 2, "1.2.3.4:80".parse().unwrap()).await;
+
+        // 第一条连接：best 选中 u1，并在 relay 之前写入上游缓存
+        assert_eq!(echo_once(front).await, b"ping");
+        assert_eq!(hits1.load(Ordering::Relaxed), 1);
+        assert_eq!(hits2.load(Ordering::Relaxed), 0);
+
+        // 前置条件：确认缓存里确实是 u1。否则后面的断言会因为"没命中缓存"而
+        // 侥幸通过 —— 未命中时也会因 u1 被避让而选到 u2。
+        let cached = state
+            .get_cached_upstream(
+                "127.0.0.1".parse().unwrap(),
+                "1.2.3.4".parse().unwrap(),
+                None,
+            )
+            .expect("best 策略应写入上游缓存");
+        assert_eq!(cached.id, "u1");
+
+        // 模拟另一个请求把 u1 打入业务冷却
+        u1.penalize();
+
+        // 第二条连接：缓存命中的 u1 已避让，必须丢掉缓存重新选路到 u2
+        assert_eq!(echo_once(front).await, b"ping");
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server 未结束")
+            .unwrap();
+        assert_eq!(
+            hits1.load(Ordering::Relaxed),
+            1,
+            "已避让的缓存上游不应再被拨号"
+        );
+        assert_eq!(hits2.load(Ordering::Relaxed), 1, "应重新选路到健康上游");
+    }
+
+    #[tokio::test]
+    async fn distribution_strategies_ignore_route_cache() {
+        use std::sync::atomic::Ordering;
+
+        let (addr1, hits1) = spawn_counting_fake_socks5().await;
+        let (addr2, hits2) = spawn_counting_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&two_upstream_config(
+            addr1, addr2, "rr", 1.0,
+        )));
+
+        let (front, server) = spawn_tcp_handler(&state, 2, "1.2.3.4:80".parse().unwrap()).await;
+
+        // 同一目标连两次：rr 不读写缓存，因此必须各落一条上游
+        assert_eq!(echo_once(front).await, b"ping");
+        assert_eq!(echo_once(front).await, b"ping");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server 未结束")
+            .unwrap();
+
+        assert_eq!(hits1.load(Ordering::Relaxed), 1, "rr 不应把同一目标钉在 u1");
+        assert_eq!(hits2.load(Ordering::Relaxed), 1, "rr 应轮到 u2");
+        assert!(
+            state
+                .get_cached_upstream(
+                    "127.0.0.1".parse().unwrap(),
+                    "1.2.3.4".parse().unwrap(),
+                    None,
+                )
+                .is_none(),
+            "rr 不应写入上游缓存"
+        );
+    }
+
+    #[tokio::test]
+    async fn distribution_strategies_ignore_preseeded_cache() {
+        use std::sync::atomic::Ordering;
+
+        let (addr1, hits1) = spawn_counting_fake_socks5().await;
+        let (addr2, hits2) = spawn_counting_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&two_upstream_config(
+            addr1, addr2, "rr", 1.0,
+        )));
+        let client_ip = "127.0.0.1".parse().unwrap();
+        let target_ip = "1.2.3.4".parse().unwrap();
+
+        // 预填指向 u2：若只 gate 写入而不 gate 读取，rr 的第一条连接会直接拨 u2
+        let u2 = state.upstreams.find_by_id("u2").expect("upstream u2");
+        state.cache_upstream(client_ip, target_ip, None, &u2);
+        assert!(
+            state
+                .get_cached_upstream(client_ip, target_ip, None)
+                .is_some(),
+            "预填应生效，否则这个用例证明不了读侧 gate"
+        );
+
+        let (front, server) = spawn_tcp_handler(&state, 1, "1.2.3.4:80".parse().unwrap()).await;
+        assert_eq!(echo_once(front).await, b"ping");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server 未结束")
+            .unwrap();
+
+        assert_eq!(
+            hits1.load(Ordering::Relaxed),
+            1,
+            "rr 应忽略预填缓存，按轮询选 u1"
+        );
+        assert_eq!(hits2.load(Ordering::Relaxed), 0, "rr 不应读缓存");
+    }
+
+    /// 命中不续期：TTL 从写入缓存时（重新选路并拨号成功之后）起算。
+    ///
+    /// 用注入的时钟（基准 Instant + 毫秒偏移），不依赖墙钟：条目记在 t=0，
+    /// t=+2s 再命中一次（若续期，起点会变成 +2s），t=+4s 再连时距最初写入已 4 秒
+    /// > TTL(3)，而距那次命中只有 2 秒 —— 只有"命中不回写"的实现在这里才会过期。
+    #[tokio::test]
+    async fn cache_hit_does_not_extend_ttl() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let (addr1, hits1) = spawn_counting_fake_socks5().await;
+        let (addr2, hits2) = spawn_counting_fake_socks5().await;
+        let clock = Arc::new(AtomicU64::new(0));
+        let state = Arc::new(AppState::for_test_with_cache_clock(
+            &two_upstream_config_with_ttl(addr1, addr2, "best", 3.0, 3),
+            Arc::clone(&clock),
+        ));
+        let client_ip = "127.0.0.1".parse().unwrap();
+        let target_ip = "1.2.3.4".parse().unwrap();
+        // 同上：过期后的重新选路会进 best 分支，必须先排除 5% 探索
+        for up in state.upstreams.iter() {
+            up.mark_measured_for_test();
+        }
+
+        let u2 = state.upstreams.find_by_id("u2").expect("upstream u2");
+        state.cache_upstream(client_ip, target_ip, None, &u2);
+
+        let (front, server) = spawn_tcp_handler(&state, 3, "1.2.3.4:80".parse().unwrap()).await;
+
+        // t=+0s：命中 u2
+        assert_eq!(echo_once(front).await, b"ping");
+        // t=+2s：仍在 TTL(3) 内，命中 u2（续期实现会把起点改成 +2s）
+        clock.store(2_000, Ordering::Relaxed);
+        assert_eq!(echo_once(front).await, b"ping");
+        // t=+4s：距最初写入 4 > TTL(3)，距那次命中 2 < TTL
+        clock.store(4_000, Ordering::Relaxed);
+        assert_eq!(echo_once(front).await, b"ping");
+
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server 未结束")
+            .unwrap();
+
+        assert_eq!(
+            hits2.load(Ordering::Relaxed),
+            2,
+            "TTL 内的两次命中都应走 u2"
+        );
+        assert_eq!(
+            hits1.load(Ordering::Relaxed),
+            1,
+            "命中不应续期：条目过期后必须重新比较分数并选 u1"
+        );
+    }
+
+    #[tokio::test]
+    async fn healthy_cache_hit_beats_score_for_best() {
+        use std::sync::atomic::Ordering;
+
+        let (addr1, hits1) = spawn_counting_fake_socks5().await;
+        let (addr2, hits2) = spawn_counting_fake_socks5().await;
+        // best + u1 gain=3：没有缓存时必定选 u1
+        let state = Arc::new(AppState::for_test(&two_upstream_config(
+            addr1, addr2, "best", 3.0,
+        )));
+        let client_ip = "127.0.0.1".parse().unwrap();
+        let target_ip = "1.2.3.4".parse().unwrap();
+        // 标记为已测量：正常路径走缓存命中、用不上；但若缓存读取回归成"未命中"，
+        // 5% 的未测量链路探索可能碰巧选中 u2，让这条负向对照假绿。
+        for up in state.upstreams.iter() {
+            up.mark_measured_for_test();
+        }
+
+        // 预填指向分数更低的 u2：健康命中必须优先于评分，这是保留缓存的契约
+        let u2 = state.upstreams.find_by_id("u2").expect("upstream u2");
+        state.cache_upstream(client_ip, target_ip, None, &u2);
+
+        let (front, server) = spawn_tcp_handler(&state, 1, "1.2.3.4:80".parse().unwrap()).await;
+        assert_eq!(echo_once(front).await, b"ping");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server 未结束")
+            .unwrap();
+
+        assert_eq!(
+            hits1.load(Ordering::Relaxed),
+            0,
+            "健康缓存命中应跳过评分，不选分数更高的 u1"
+        );
+        assert_eq!(hits2.load(Ordering::Relaxed), 1, "应拨缓存里的 u2");
+    }
 
     const REQUEST: &[u8] = b"GET / HTTP/1.0\r\n\r\n";
     const RESPONSE: &[u8] = b"HTTP/1.0 200 OK\r\n\r\nhello";
