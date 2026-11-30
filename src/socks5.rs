@@ -199,6 +199,40 @@ pub async fn socks5_auth(stream: &mut TcpStream, creds: Option<(&str, &str)>) ->
     Ok(())
 }
 
+/// SOCKS5 代理对 CONNECT 请求的拒绝（reply code 非 `0x00`）。
+///
+/// 与"代理自身不可达 / 鉴权失败 / 超时"不同，这类错误只说明**代理到目标**这段
+/// 不通（拒绝连接、主机不可达、规则不允许等），不能据此判定上游本身有问题。
+/// 调用方用 `anyhow::Error::downcast_ref::<Socks5ReplyError>()` 区分。
+#[derive(Debug, Clone, Copy)]
+pub struct Socks5ReplyError(pub u8);
+
+impl Socks5ReplyError {
+    /// 该回复码是否只说明"代理到目标"这段不通，而不是上游或协议本身有问题。
+    ///
+    /// 只把语义上明确指向目的地的码归入这一类：
+    /// - `0x02` connection not allowed by ruleset：目标被规则拒绝
+    /// - `0x04` host unreachable：目标主机不可达
+    /// - `0x05` connection refused：目标端口拒绝
+    ///
+    /// 其余保持原有处理（触发上游冷却）：`0x01` 服务器一般故障、`0x03` network
+    /// unreachable、`0x06` TTL expired 语义模糊，可能出在代理侧；`0x07` / `0x08`
+    /// 是命令 / 地址类型不支持，属于上游能力或配置问题 —— 保留冷却是一项策略选择
+    /// （这类上游通常整体不可用），但注意 `0x08` 可能只对本次请求的地址类型不适用，
+    /// 换一种地址类型的目标未必失败。
+    pub fn is_target_level(self) -> bool {
+        matches!(self.0, 0x02 | 0x04 | 0x05)
+    }
+}
+
+impl std::fmt::Display for Socks5ReplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SOCKS5 connect failed, reply code {:#x}", self.0)
+    }
+}
+
+impl std::error::Error for Socks5ReplyError {}
+
 pub async fn socks5_connect(
     target: Socks5Target<'_>,
     socks5_addr: SocketAddr,
@@ -258,10 +292,8 @@ pub async fn socks5_connect(
         bail!("invalid SOCKS5 version in connect response: {:#x}", resp[0]);
     }
 
-    if resp[1] != 0x00 {
-        bail!("SOCKS5 connect failed, reply code {:#x}", resp[1]);
-    }
-
+    // 先做协议合法性校验，再按 REP 分类：格式本就不合法的回复不能被当成"目标拒绝"，
+    // 否则一个坏实现发的畸形包会让上游逃过冷却。
     if resp[2] != 0x00 {
         bail!(
             "invalid SOCKS5 reserved field in connect response: {:#x}",
@@ -269,12 +301,18 @@ pub async fn socks5_connect(
         );
     }
 
+    // 先把 ATYP / BND.ADDR / BND.PORT 完整解析掉，再做 REP 分类：REP 非 0 但
+    // 地址类型非法或回复被截断时，这是协议错误而不是"目标拒绝"，不能据此让上游
+    // 逃过冷却。
     let skip_len = match resp[3] {
         0x01 => 4 + 2,
         0x04 => 16 + 2,
         0x03 => {
             let mut l = [0u8; 1];
-            stream.read_exact(&mut l).await?;
+            stream
+                .read_exact(&mut l)
+                .await
+                .context("failed to read SOCKS5 bound address length")?;
             l[0] as usize + 2
         }
         _ => bail!("invalid SOCKS5 address type in response: {:#x}", resp[3]),
@@ -285,6 +323,10 @@ pub async fn socks5_connect(
         .read_exact(&mut dummy)
         .await
         .context("failed to skip SOCKS5 address in response")?;
+
+    if resp[1] != 0x00 {
+        return Err(Socks5ReplyError(resp[1]).into());
+    }
 
     Ok(stream)
 }
@@ -433,6 +475,97 @@ pub async fn socks5_udp_associate_for_client(
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// 假 SOCKS5 服务端：完成握手后按 `reply` 原样回包，然后关闭。
+    async fn spawn_reply_server(reply: &'static [u8]) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = [0u8; 2];
+            if sock.read_exact(&mut head).await.is_err() {
+                return;
+            }
+            let mut methods = vec![0u8; head[1] as usize];
+            if sock.read_exact(&mut methods).await.is_err() {
+                return;
+            }
+            let _ = sock.write_all(&[0x05, 0x00]).await;
+            let mut req = [0u8; 4];
+            if sock.read_exact(&mut req).await.is_err() {
+                return;
+            }
+            // 测试只用 IPv4 目标：ATYP(1) + addr(4) + port(2)
+            let mut dst = [0u8; 6];
+            if sock.read_exact(&mut dst).await.is_err() {
+                return;
+            }
+            let _ = sock.write_all(reply).await;
+        });
+        addr
+    }
+
+    async fn connect_and_expect_reply(reply: &'static [u8]) -> anyhow::Error {
+        let addr = spawn_reply_server(reply).await;
+        let target = Socks5Target::Ip("1.2.3.4:80".parse().unwrap());
+        socks5_connect(target, addr, 0, None, false)
+            .await
+            .expect_err("畸形或拒绝回复都应返回错误")
+    }
+
+    #[tokio::test]
+    async fn valid_refusal_is_typed_as_reply_error() {
+        // 05 05 00 01 + 0.0.0.0:0：格式完整的 connection refused
+        let err = connect_and_expect_reply(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+        let reply = err
+            .downcast_ref::<Socks5ReplyError>()
+            .expect("完整回复应被识别为 REP 错误");
+        assert_eq!(reply.0, 0x05);
+        assert!(reply.is_target_level());
+    }
+
+    #[tokio::test]
+    async fn refusal_with_invalid_atyp_is_protocol_error() {
+        // ATYP = 0xff：格式不合法，不能当成"目标拒绝"
+        let err = connect_and_expect_reply(&[0x05, 0x05, 0x00, 0xff]).await;
+        assert!(
+            err.downcast_ref::<Socks5ReplyError>().is_none(),
+            "非法 ATYP 不是目标级拒绝: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refusal_with_truncated_address_is_protocol_error() {
+        // ATYP 合法但地址被截断：同样不是目标级拒绝
+        let err = connect_and_expect_reply(&[0x05, 0x05, 0x00, 0x01]).await;
+        assert!(
+            err.downcast_ref::<Socks5ReplyError>().is_none(),
+            "截断回复不是目标级拒绝: {err:#}"
+        );
+    }
+
+    #[test]
+    fn reply_code_classification_is_explicit() {
+        // 语义上指向目的地的：换一条上游可能就好，不该冷却整条链路
+        for code in [0x02, 0x04, 0x05] {
+            assert!(
+                Socks5ReplyError(code).is_target_level(),
+                "{code:#x} 应归为目标级"
+            );
+        }
+        // 代理侧故障 / 语义模糊 / 能力不匹配：保持原有处理
+        for code in [0x01, 0x03, 0x06, 0x07, 0x08, 0x09] {
+            assert!(
+                !Socks5ReplyError(code).is_target_level(),
+                "{code:#x} 不应归为目标级"
+            );
+        }
+    }
 
     #[test]
     fn build_udp_ipv4() {

@@ -80,13 +80,25 @@ async fn try_connect_socks5_group(
                 warn!(
                     upstream_id = %up.id,
                     error = format!("{:#}", e),
+                    target_level = is_target_level_error(&e),
                     "upstream connect failed"
                 );
-                up.penalize();
+                // 目标级拒绝只影响本次请求：failed 集合已把该上游排除，下一轮换
+                // 一条再试；把整条上游冷却 60 秒会连带影响同组其他目标。
+                if !is_target_level_error(&e) {
+                    up.penalize();
+                }
                 failed.insert(up.id.clone());
             }
         }
     }
+}
+
+/// 该错误是否只是"代理到目标"这段不通（SOCKS5 CONNECT 被拒），而不是上游本身
+/// 有问题。前者只该在本次请求里换一条上游，不该把整条上游打入冷却。
+fn is_target_level_error(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<crate::socks5::Socks5ReplyError>()
+        .is_some_and(|reply| reply.is_target_level())
 }
 
 pub fn decide_tcp_upstream_target(
@@ -400,7 +412,9 @@ pub async fn handle_tcp_connection(
                             target_ip,
                             domain.as_deref(),
                         );
-                        cached_up.penalize();
+                        if !is_target_level_error(&e) {
+                            cached_up.penalize();
+                        }
                         let (s, up) = pick_and_connect(
                             &target,
                             &state,
@@ -742,6 +756,48 @@ mod tests {
         (addr, hits)
     }
 
+    /// 对任何 CONNECT 都回 `0x05 connection refused` 的假上游：代理本身可达、
+    /// 鉴权通过，只是"到目标"这段不通。
+    async fn serve_refusing_fake_socks5(sock: &mut TcpStream) -> std::io::Result<()> {
+        let mut head = [0u8; 2];
+        sock.read_exact(&mut head).await?;
+        let mut methods = vec![0u8; head[1] as usize];
+        sock.read_exact(&mut methods).await?;
+        sock.write_all(&[0x05, 0x00]).await?;
+
+        let mut req = [0u8; 4];
+        sock.read_exact(&mut req).await?;
+        // 测试只用 IPv4 目标：ATYP(1) + addr(4) + port(2)
+        let skip = match req[3] {
+            0x01 => 6,
+            0x04 => 18,
+            _ => return Ok(()),
+        };
+        let mut dst = [0u8; 18];
+        sock.read_exact(&mut dst[..skip]).await?;
+        sock.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await?;
+        Ok(())
+    }
+
+    async fn spawn_refusing_fake_socks5() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let _ = serve_refusing_fake_socks5(&mut sock).await;
+                });
+            }
+        });
+        (addr, hits)
+    }
+
     async fn serve_fake_socks5(sock: &mut TcpStream) -> std::io::Result<()> {
         // 握手：VER NMETHODS METHODS...
         let mut head = [0u8; 2];
@@ -963,6 +1019,77 @@ addr = "{addr2}"
             "已避让的缓存上游不应再被拨号"
         );
         assert_eq!(hits2.load(Ordering::Relaxed), 1, "应重新选路到健康上游");
+    }
+
+    /// 目标级拒绝（SOCKS5 CONNECT 被拒）只应影响本次请求，不能把上游打入冷却。
+    #[tokio::test]
+    async fn target_level_refusal_does_not_penalize_upstream() {
+        use std::sync::atomic::Ordering;
+
+        let (addr1, hits1) = spawn_refusing_fake_socks5().await;
+        let (addr2, hits2) = spawn_counting_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&two_upstream_config(
+            addr1, addr2, "rr", 1.0,
+        )));
+        let u1 = state.upstreams.find_by_id("u1").expect("upstream u1");
+
+        let (front, server) = spawn_tcp_handler(&state, 1, "1.2.3.4:80".parse().unwrap()).await;
+        // 本次请求最终应通过 u2 成功
+        assert_eq!(echo_once(front).await, b"ping");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server 未结束")
+            .unwrap();
+
+        assert_eq!(hits1.load(Ordering::Relaxed), 1, "应尝试过 u1");
+        assert_eq!(hits2.load(Ordering::Relaxed), 1, "目标级失败后应换到 u2");
+        assert!(
+            !u1.is_penalized(),
+            "目标级拒绝不应把上游打入冷却（否则同组其他目标也会被连累）"
+        );
+    }
+
+    /// 缓存命中时遇到目标级拒绝：旧映射要被替换成备用上游，且原上游不进冷却。
+    #[tokio::test]
+    async fn cached_target_level_refusal_replaces_mapping_without_penalty() {
+        use std::sync::atomic::Ordering;
+
+        let (addr1, hits1) = spawn_refusing_fake_socks5().await;
+        let (addr2, hits2) = spawn_counting_fake_socks5().await;
+        // 必须用会读写缓存的策略（best / weighted），rr 不走缓存
+        let state = Arc::new(AppState::for_test(&two_upstream_config(
+            addr1, addr2, "best", 1.0,
+        )));
+        let client_ip = "127.0.0.1".parse().unwrap();
+        let target_ip = "1.2.3.4".parse().unwrap();
+        let u1 = state.upstreams.find_by_id("u1").expect("upstream u1");
+
+        // 预填指向会拒绝的 u1
+        state.cache_upstream(client_ip, target_ip, None, &u1);
+        assert_eq!(
+            state
+                .get_cached_upstream(client_ip, target_ip, None)
+                .map(|u| u.id.clone()),
+            Some("u1".to_string())
+        );
+
+        let (front, server) = spawn_tcp_handler(&state, 1, "1.2.3.4:80".parse().unwrap()).await;
+        assert_eq!(echo_once(front).await, b"ping");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server 未结束")
+            .unwrap();
+
+        assert_eq!(hits1.load(Ordering::Relaxed), 1, "应先尝试缓存里的 u1");
+        assert_eq!(hits2.load(Ordering::Relaxed), 1, "目标级失败后应换到 u2");
+        assert_eq!(
+            state
+                .get_cached_upstream(client_ip, target_ip, None)
+                .map(|u| u.id.clone()),
+            Some("u2".to_string()),
+            "旧映射应被替换成成功的那条上游"
+        );
+        assert!(!u1.is_penalized(), "目标级拒绝不应把上游打入冷却");
     }
 
     #[tokio::test]
