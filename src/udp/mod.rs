@@ -414,6 +414,7 @@ async fn connect_socks5_udp(state: &AppState, spec: &UdpSessionSpec) -> Result<S
         .ok_or_else(|| anyhow!("no upstream available for group '{}'", group))?;
     debug!(
         upstream_id = %up.id,
+        upstream_alias = %up.alias_label(),
         upstream_addr = %up.addr,
         score = up.score(),
         kind = ?key.kind,

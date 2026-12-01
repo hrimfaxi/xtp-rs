@@ -79,6 +79,7 @@ async fn try_connect_socks5_group(
             Err(e) => {
                 warn!(
                     upstream_id = %up.id,
+                    upstream_alias = %up.alias_label(),
                     error = format!("{:#}", e),
                     target_level = is_target_level_error(&e),
                     "upstream connect failed"
@@ -196,6 +197,7 @@ async fn relay_tcp(
                 debug!(
                     target = %target,
                     upstream_id = %up.id,
+                    upstream_alias = %up.alias_label(),
                     score = up.score(),
                     sent = sent,
                     recv = recv,
@@ -221,6 +223,7 @@ async fn relay_tcp(
                 warn!(
                     target = %target,
                     upstream_id = %up.id,
+                    upstream_alias = %up.alias_label(),
                     grace_secs = grace_secs,
                     duration_ms = duration.as_millis(),
                     total = total,
@@ -243,6 +246,7 @@ async fn relay_tcp(
                 error!(
                     target = %target,
                     upstream_id = %up.id,
+                    upstream_alias = %up.alias_label(),
                     score = up.score(),
                     copy_errors_total = copy_errors_total,
                     error = format!("{:#}", e),
@@ -281,6 +285,7 @@ async fn pick_and_connect(
     let (s, up) = try_connect_socks5_group(target, state, group, exclude).await?;
     debug!(
         upstream_id = %up.id,
+        upstream_alias = %up.alias_label(),
         upstream_addr = %up.addr,
         score = up.score(),
         target = %orig_dst,
@@ -376,6 +381,7 @@ pub async fn handle_tcp_connection(
                 let up = cached_up.take().expect("checked above");
                 debug!(
                     upstream_id = %up.id,
+                    upstream_alias = %up.alias_label(),
                     "cached upstream is penalized, re-pick"
                 );
                 state.remove_cached_upstream(client_addr.ip(), target_ip, domain.as_deref());
@@ -394,6 +400,7 @@ pub async fn handle_tcp_connection(
                     Ok(s) => {
                         debug!(
                             upstream_id = %cached_up.id,
+                            upstream_alias = %cached_up.alias_label(),
                             upstream_addr = %cached_up.addr,
                             score = cached_up.score(),
                             target = %orig_dst,
@@ -404,6 +411,7 @@ pub async fn handle_tcp_connection(
                     Err(e) => {
                         warn!(
                             upstream_id = %cached_up.id,
+                            upstream_alias = %cached_up.alias_label(),
                             error = format!("{:#}", e),
                             "cached upstream connect failed, falling back to pick"
                         );
@@ -532,6 +540,7 @@ pub async fn run_tcp_port_forward(
                                 Ok((s, up)) => {
                                     debug!(
                                         upstream_id = %up.id,
+                                        upstream_alias = %up.alias_label(),
                                         upstream_addr = %up.addr,
                                         score = up.score(),
                                         remote = %remote,
@@ -565,6 +574,7 @@ pub async fn run_tcp_port_forward(
                                         remote = %remote,
                                         peer = %peer_addr,
                                         upstream_id = %up.id,
+                                        upstream_alias = %up.alias_label(),
                                         score = up.score(),
                                         sent = sent,
                                         recv = recv,
@@ -577,6 +587,7 @@ pub async fn run_tcp_port_forward(
                                         remote = %remote,
                                         peer = %peer_addr,
                                         upstream_id = %up.id,
+                                        upstream_alias = %up.alias_label(),
                                         grace_secs = grace_secs,
                                         duration_ms = duration.as_millis(),
                                         total = tcp_relay_half_close_timeouts(),
@@ -587,6 +598,7 @@ pub async fn run_tcp_port_forward(
                                     error!(
                                         remote = %remote,
                                         upstream_id = %up.id,
+                                        upstream_alias = %up.alias_label(),
                                         score = up.score(),
                                         copy_errors_total = tcp_relay_copy_errors(),
                                         error = format!("{:#}", e),

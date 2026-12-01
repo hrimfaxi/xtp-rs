@@ -305,9 +305,9 @@ quic_weight = 40
 # 上游分数打印间隔（秒），仅在日志级别为 info（默认）及以上时生效。
 # 每轮输出一张按有效分降序的表格（flags 图例、列含义见
 # docs/工作原理.md 的「5.5 分数打印」）：
-#   id              flags     score   tcp   qup   qdn  rate_mbps   gain      age  grp
-#   combine_p20819  TUD         516   973    62    62      16.63   1.00       15  youtube
-#   combine_p20822  UD          189    75   999   999          -   1.00       15  default
+#   id              flags     score   tcp   qup   qdn  rate_mbps   gain      age  grp      alias
+#   combine_p20819  TUD         516   973    62    62      16.63   1.00       15  youtube  hk-01
+#   combine_p20822  UD          189    75   999   999          -   1.00       15  default  -
 # 默认值：0（禁用）。旧名 upstream_score_debug_interval_secs 仍可作为别名使用。
 # upstream_score_printer_interval_secs = 10
 
@@ -319,6 +319,8 @@ quic_weight = 40
 [[upstream]]
 id = "default-upstream"
 addr = "127.0.0.1:20808"
+# alias = "hk-01"   # 展示用别名
+# 别名只用于日志与分数表，不参与选路与去重；内部换行/制表符会被折叠成单个空格。
 
 # 注意：upstream 列表不能为空，否则程序启动失败！
 

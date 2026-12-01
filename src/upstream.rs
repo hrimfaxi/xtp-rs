@@ -163,6 +163,8 @@ impl Drop for ConnToken {
 #[derive(Debug)]
 pub struct Upstream {
     pub id: String,
+    /// 展示用别名；只影响日志与分数表，不参与选路和去重。
+    pub alias: Option<String>,
     pub addr: SocketAddr,
     pub groups: Vec<String>,
     pub gain: f64,
@@ -215,14 +217,27 @@ pub struct Upstream {
 }
 
 impl Upstream {
+    /// 测试便捷构造：不带 alias。生产路径统一走 [`Upstream::new_with_alias`]。
+    #[cfg(test)]
     pub fn new(
         id: impl Into<String>,
         addr: SocketAddr,
         groups: Vec<String>,
         gain: f64,
     ) -> Arc<Self> {
+        Self::new_with_alias(id, None, addr, groups, gain)
+    }
+
+    pub fn new_with_alias(
+        id: impl Into<String>,
+        alias: Option<String>,
+        addr: SocketAddr,
+        groups: Vec<String>,
+        gain: f64,
+    ) -> Arc<Self> {
         Arc::new(Self {
             id: id.into(),
+            alias,
             registry: std::sync::Mutex::new(Vec::new()),
             addr,
             groups,
@@ -250,6 +265,11 @@ impl Upstream {
             probe_quality_down: AtomicU64::new(0),
             probe_quality_down_secs: AtomicU64::new(0),
         })
+    }
+
+    /// 展示用别名；未配置时为 `-`，与分数表的占位口径一致。
+    pub fn alias_label(&self) -> &str {
+        self.alias.as_deref().unwrap_or("-")
     }
 
     pub fn set_quic_weight(&self, w: u32) {
@@ -380,6 +400,7 @@ impl Upstream {
                 // tcp_score 由 run_relative_score_task 统一做组内归一化后写入。
                 debug!(
                     id = %self.id,
+                    alias = %self.alias_label(),
                     alive = alive,
                     active = active,
                     delta_mib = %delta_mib,
@@ -398,6 +419,7 @@ impl Upstream {
                 self.tcp_score_initialized.store(true, Ordering::Relaxed);
                 debug!(
                     id = %self.id,
+                    alias = %self.alias_label(),
                     alive = alive,
                     active = active,
                     delta_mib = %delta_mib,
@@ -427,6 +449,7 @@ impl Upstream {
         if eff > 10_000_000.0 {
             debug!(
                 id = %self.id,
+                alias = %self.alias_label(),
                 raw_score,
                 gain = self.gain,
                 effective_score = clamped,
@@ -1979,6 +2002,7 @@ pub async fn run_score_printer(
             let stale_secs = up.quic_stale_secs();
             scores.push(UpstreamScoreSnapshot {
                 id: up.id.as_str(),
+                alias: up.alias.as_deref(),
                 tcp_raw: up.tcp_score_raw(),
                 tcp_init: up.tcp_score_initialized(),
                 quic_up_raw: up.quic_uplink_score_raw(),
@@ -2049,14 +2073,30 @@ fn format_score_table(rows: &[UpstreamScoreSnapshot<'_>]) -> String {
         .max()
         .unwrap_or(2)
         .max(2);
+    // 没有任何 upstream 配 alias 时整列省略，避免小屏路由上白占宽度
+    let has_alias = rows.iter().any(|r| r.alias.is_some());
+    let alias_w = rows
+        .iter()
+        .filter_map(|r| r.alias)
+        .map(|a| a.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(5);
     let grp_w = rows
         .iter()
         .map(|r| groups_label(r.groups).chars().count())
         .max()
         .unwrap_or(3)
         .max(3);
+    // alias 放最后一列：列宽按字符数算，CJK 别名在终端上占两格，放中间会把
+    // 后面的列整体顶偏；放末尾则只影响本行尾部留白，其他列仍然对齐
+    let alias_header = if has_alias {
+        format!("  {:<alias_w$}", "alias")
+    } else {
+        String::new()
+    };
     let mut out = format!(
-        "  {id:<id_w$}  {flags:<5}  {score:>8}  {tcp:>4}  {qup:>4}  {qdn:>4}  {rate:>9}  {gain:>5}  {age:>7}  {grp:<grp_w$}\n",
+        "  {id:<id_w$}  {flags:<5}  {score:>8}  {tcp:>4}  {qup:>4}  {qdn:>4}  {rate:>9}  {gain:>5}  {age:>7}  {grp:<grp_w$}{alias_header}\n",
         id = "id",
         flags = "flags",
         score = "score",
@@ -2107,8 +2147,14 @@ fn format_score_table(rows: &[UpstreamScoreSnapshot<'_>]) -> String {
             None => "-".to_string(),
         };
 
+        let alias_cell = if has_alias {
+            format!("  {:<alias_w$}", r.alias.unwrap_or("-"))
+        } else {
+            String::new()
+        };
+
         out.push_str(&format!(
-            "  {id:<id_w$}  {flags:<5}  {score:>8}  {tcp:>4}  {qup:>4}  {qdn:>4}  {rate:>9}  {gain:>5.2}  {age:>7}  {grp:<grp_w$}\n",
+            "  {id:<id_w$}  {flags:<5}  {score:>8}  {tcp:>4}  {qup:>4}  {qdn:>4}  {rate:>9}  {gain:>5.2}  {age:>7}  {grp:<grp_w$}{alias_cell}\n",
             id = r.id,
             flags = flags,
             score = r.eff_score,
@@ -2130,6 +2176,8 @@ fn format_score_table(rows: &[UpstreamScoreSnapshot<'_>]) -> String {
 /// 单个 upstream 的分数快照，用于调试打印
 struct UpstreamScoreSnapshot<'a> {
     id: &'a str,
+    /// 未配置 alias 的 upstream 为 `None`，此时表里不出现 alias 列
+    alias: Option<&'a str>,
     tcp_raw: u32,
     tcp_init: bool,
     quic_up_raw: u32,
@@ -3224,6 +3272,7 @@ mod tests {
         let rows = vec![
             UpstreamScoreSnapshot {
                 id: "fast",
+                alias: None,
                 tcp_raw: 942,
                 tcp_init: true,
                 quic_up_raw: 40,
@@ -3240,6 +3289,7 @@ mod tests {
             },
             UpstreamScoreSnapshot {
                 id: "stale_link",
+                alias: None,
                 tcp_raw: 75,
                 tcp_init: true,
                 quic_up_raw: 498,
@@ -3256,6 +3306,7 @@ mod tests {
             },
             UpstreamScoreSnapshot {
                 id: "down_only",
+                alias: None,
                 tcp_raw: 75,
                 tcp_init: false,
                 quic_up_raw: 75,
@@ -3272,6 +3323,7 @@ mod tests {
             },
             UpstreamScoreSnapshot {
                 id: "up_only",
+                alias: None,
                 tcp_raw: 75,
                 tcp_init: true,
                 quic_up_raw: 301,
@@ -3288,6 +3340,7 @@ mod tests {
             },
             UpstreamScoreSnapshot {
                 id: "no_sample",
+                alias: None,
                 tcp_raw: DEFAULT_SCORE,
                 tcp_init: false,
                 quic_up_raw: DEFAULT_SCORE,
@@ -3361,6 +3414,59 @@ mod tests {
         // 不属于任何组时与 rate/age 一致，用 `-` 占位
         assert_eq!(down_only[9], "-");
         assert_eq!(fast[9], "poe,default");
+    }
+
+    #[test]
+    fn score_table_shows_alias_column_only_when_configured() {
+        fn snapshot<'a>(
+            id: &'a str,
+            alias: Option<&'a str>,
+            groups: &'a [String],
+        ) -> UpstreamScoreSnapshot<'a> {
+            UpstreamScoreSnapshot {
+                id,
+                alias,
+                tcp_raw: 500,
+                tcp_init: true,
+                quic_up_raw: 500,
+                quic_up_age: 0,
+                quic_up_init: true,
+                quic_down_raw: 500,
+                quic_down_age: 0,
+                quic_down_init: true,
+                rate_mibs: None,
+                eff_score: 500,
+                gain: 1.0,
+                groups,
+                stale_secs: 180,
+            }
+        }
+
+        let groups = vec!["default".to_string()];
+
+        // 一条 alias 都没有时整列省略，避免小屏路由上白占宽度
+        let table = format_score_table(&[snapshot("combine_p20820", None, &groups)]);
+        assert!(
+            !table.contains("alias"),
+            "unexpected alias column:\n{table}"
+        );
+
+        // 只要有一条配置了 alias，整列出现；未配置的行用 `-` 占位
+        let table = format_score_table(&[
+            snapshot("combine_p20820", Some("hk-01"), &groups),
+            snapshot("combine_p20818", None, &groups),
+        ]);
+        let lines: Vec<&str> = table.lines().collect();
+        assert!(lines[0].contains("alias"));
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.chars().count() == lines[0].chars().count()),
+            "rows must share the same width:\n{table}"
+        );
+        // alias 是最后一列，未配置 alias 的行用 `-` 占位
+        assert_eq!(lines[1].split_whitespace().last(), Some("hk-01"));
+        assert_eq!(lines[2].split_whitespace().last(), Some("-"));
     }
 
     // ---------- per-connection rate / relative scoring ----------

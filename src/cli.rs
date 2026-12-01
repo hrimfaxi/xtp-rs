@@ -58,6 +58,10 @@ pub struct PortForward {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct UpstreamConfig {
     pub id: String,
+    #[serde(default)]
+    /// 展示用别名（如服务器名称），仅影响日志与分数表，不参与选路和去重。
+    /// 空白字符串等同于未设置。
+    pub alias: Option<String>,
     pub addr: SocketAddr,
     #[serde(default)]
     /// 所属分组，未设置则自动属于 ["default"]
@@ -806,6 +810,21 @@ fn effective_groups(groups: Option<&[String]>) -> Vec<String> {
     out
 }
 
+/// 展示用别名的归一化：控制字符（含换行、制表、ESC）替换为空格，连续空白折叠成
+/// 单个空格，再去掉首尾空白；归一化后为空的等同于未设置。
+///
+/// 别名会原样进分数表的单行表格与 `upstream_alias` 日志字段，带换行的别名会把
+/// 一行拆成两行、带 ESC 的别名会往终端里塞控制序列，所以在归一化时一并清掉。
+fn effective_alias(alias: Option<&str>) -> Option<String> {
+    let alias = alias?;
+    let single_line: String = alias
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = single_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
 impl Config {
     pub fn build_upstream_set(&self) -> anyhow::Result<UpstreamSet> {
         if self.upstream.is_empty() {
@@ -829,7 +848,8 @@ impl Config {
             .iter()
             .map(|u| {
                 let groups = effective_groups(u.groups.as_deref());
-                Upstream::new(u.id.trim().to_string(), u.addr, groups, u.gain)
+                let alias = effective_alias(u.alias.as_deref());
+                Upstream::new_with_alias(u.id.trim().to_string(), alias, u.addr, groups, u.gain)
             })
             .collect();
 
@@ -1147,6 +1167,7 @@ mod tests {
             direct_local_ip: true,
             upstream: vec![UpstreamConfig {
                 id: "u1".into(),
+                alias: None,
                 addr: "127.0.0.1:1080".parse().unwrap(),
                 groups: None,
                 gain: default_gain(),
@@ -1252,6 +1273,7 @@ addr = "127.0.0.1:1080"
             .insert("office".to_string(), UpstreamStrategy::Rr);
         cfg.upstream = vec![UpstreamConfig {
             id: "u1".into(),
+            alias: None,
             addr: "127.0.0.1:1080".parse().unwrap(),
             groups: Some(vec!["default".to_string(), "office".to_string()]),
             gain: default_gain(),
@@ -1262,6 +1284,42 @@ addr = "127.0.0.1:1080"
         assert_eq!(set.strategy_for("office"), UpstreamStrategy::Rr);
         // 表里没列出的分组回落到 default 键
         assert_eq!(set.strategy_for("cn"), UpstreamStrategy::Random);
+    }
+
+    #[test]
+    fn build_upstream_set_normalizes_alias() {
+        let mut cfg = minimal_config();
+        cfg.upstream = vec![
+            UpstreamConfig {
+                id: "u1".into(),
+                alias: Some("  hk-01  ".into()),
+                addr: "127.0.0.1:1080".parse().unwrap(),
+                groups: None,
+                gain: default_gain(),
+            },
+            UpstreamConfig {
+                id: "u2".into(),
+                alias: Some("   ".into()),
+                addr: "127.0.0.1:1081".parse().unwrap(),
+                groups: None,
+                gain: default_gain(),
+            },
+            UpstreamConfig {
+                id: "u3".into(),
+                alias: Some("  hk\r\n01\teast  ".into()),
+                addr: "127.0.0.1:1082".parse().unwrap(),
+                groups: None,
+                gain: default_gain(),
+            },
+        ];
+
+        let set = cfg.build_upstream_set().unwrap();
+        let u1 = set.find_by_id("u1").unwrap();
+        assert_eq!(u1.alias.as_deref(), Some("hk-01"));
+        // 只含空白等同于未配置，日志与分数表回落到 `-` 占位
+        assert_eq!(set.find_by_id("u2").unwrap().alias_label(), "-");
+        // 内部换行 / 制表符不能把分数表的一行拆成两行
+        assert_eq!(set.find_by_id("u3").unwrap().alias_label(), "hk 01 east");
     }
 
     #[test]
@@ -1285,6 +1343,7 @@ addr = "127.0.0.1:1080"
             }],
             upstream: vec![UpstreamConfig {
                 id: "x".into(),
+                alias: None,
                 addr: "127.0.0.1:1080".parse().unwrap(),
                 groups: None,
                 gain: default_gain(),
@@ -1309,12 +1368,14 @@ addr = "127.0.0.1:1080"
             upstream: vec![
                 UpstreamConfig {
                     id: "dup".into(),
+                    alias: None,
                     addr: "127.0.0.1:1".parse().unwrap(),
                     groups: None,
                     gain: default_gain(),
                 },
                 UpstreamConfig {
                     id: "dup".into(),
+                    alias: None,
                     addr: "127.0.0.1:2".parse().unwrap(),
                     groups: None,
                     gain: default_gain(),
@@ -1342,6 +1403,7 @@ addr = "127.0.0.1:1080"
         let cfg = Config {
             upstream: vec![UpstreamConfig {
                 id: "u1".into(),
+                alias: None,
                 addr: "127.0.0.1:1080".parse().unwrap(),
                 groups: Some(vec![]),
                 gain: default_gain(),
@@ -1389,6 +1451,7 @@ addr = "127.0.0.1:1080"
         let cfg = Config {
             upstream: vec![UpstreamConfig {
                 id: "   ".into(),
+                alias: None,
                 addr: "127.0.0.1:1080".parse().unwrap(),
                 groups: None,
                 gain: default_gain(),
@@ -1526,6 +1589,7 @@ addr = "127.0.0.1:1080"
             let cfg = super::Config {
                 upstream: vec![super::UpstreamConfig {
                     id: "test".into(),
+                    alias: None,
                     addr: "127.0.0.1:1080".parse().unwrap(),
                     groups: None,
                     gain: 0.0,
@@ -1540,6 +1604,7 @@ addr = "127.0.0.1:1080"
             let cfg = super::Config {
                 upstream: vec![super::UpstreamConfig {
                     id: "test".into(),
+                    alias: None,
                     addr: "127.0.0.1:1080".parse().unwrap(),
                     groups: None,
                     gain: -1.0,
@@ -1554,6 +1619,7 @@ addr = "127.0.0.1:1080"
             let cfg = super::Config {
                 upstream: vec![super::UpstreamConfig {
                     id: "test".into(),
+                    alias: None,
                     addr: "127.0.0.1:1080".parse().unwrap(),
                     groups: None,
                     gain: f64::NAN,
@@ -1568,6 +1634,7 @@ addr = "127.0.0.1:1080"
             let cfg = super::Config {
                 upstream: vec![super::UpstreamConfig {
                     id: "test".into(),
+                    alias: None,
                     addr: "127.0.0.1:1080".parse().unwrap(),
                     groups: None,
                     gain: f64::INFINITY,
@@ -1656,12 +1723,14 @@ default = "rr"
 [[upstream]]
 id = "a"
 addr = "127.0.0.1:1080"
+alias = "香港-01"
 "#;
             let cfg: super::Config = toml::from_str(raw).unwrap();
             assert!(
                 super::unknown_config_keys(raw, &cfg).is_empty(),
                 "别名键与用户自定义 map 键不应误报"
             );
+            assert_eq!(cfg.upstream[0].alias.as_deref(), Some("香港-01"));
         }
     }
 }
