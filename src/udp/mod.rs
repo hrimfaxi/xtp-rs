@@ -822,6 +822,7 @@ async fn maybe_reap_pending_udp_sniff(
     pending_sniff: &PendingSniffMap,
     key_locks: &UdpKeyLocks,
     last_reap: &mut Instant,
+    reap_task: &mut Option<tokio::task::JoinHandle<()>>,
 ) {
     let produces_pending = state.config.quic_sniff_mode == QuicSniffMode::Full;
     let interval = if produces_pending {
@@ -834,7 +835,24 @@ async fn maybe_reap_pending_udp_sniff(
     }
     *last_reap = Instant::now();
     if produces_pending {
-        reap_pending_udp_sniff(state.clone(), pending_sniff.clone()).await;
+        // 冲刷会为每条过期流建会话（SOCKS5 建连上限 connect_timeout_secs，默认
+        // 20s）。在收包循环里同步 await 会让内核的 UDP 缓冲在几秒内溢出，所有
+        // 客户端（包括健康会话）一起丢包。
+        //
+        // 上一次还没结束就跳过这次：单次冲刷内部按流串行建连，慢是正常的，叠加
+        // 更多同类任务只会一起慢。
+        //
+        // 这个任务**不能**在循环退出时 abort：`get_or_create_udp_session` 里把一个
+        // key 标成 Creating 之后，只有它自己会移除该条目并唤醒等待者。abort 掉它，
+        // 那个 key 会永久停在 Creating，之后每个报文都卡在 notified().await 上。
+        // 关闭时由 runtime.closed 让冲刷在条目之间尽快退出（见
+        // reap_pending_udp_sniff）。
+        if reap_task.as_ref().is_none_or(|h| h.is_finished()) {
+            *reap_task = Some(tokio::spawn(reap_pending_udp_sniff(
+                state.clone(),
+                pending_sniff.clone(),
+            )));
+        }
     }
     reap_idle_udp_key_locks(key_locks);
 }
@@ -857,6 +875,7 @@ pub async fn run_udp_loop(
     // 共享 sniff 状态
     let pending_sniff = Arc::new(DashMap::new());
     let mut last_pending_reap = Instant::now();
+    let mut pending_reap_task: Option<tokio::task::JoinHandle<()>> = None;
 
     loop {
         reset_udp_buf(&mut buf);
@@ -882,6 +901,7 @@ pub async fn run_udp_loop(
             &pending_sniff,
             &key_locks,
             &mut last_pending_reap,
+            &mut pending_reap_task,
         )
         .await;
 
@@ -926,6 +946,7 @@ pub async fn run_udp_port_forward(
     let key_locks: UdpKeyLocks = Arc::new(DashMap::new());
     let pending_sniff = Arc::new(DashMap::new());
     let mut last_pending_reap = Instant::now();
+    let mut pending_reap_task: Option<tokio::task::JoinHandle<()>> = None;
 
     loop {
         reset_udp_buf(&mut buf);
@@ -949,6 +970,7 @@ pub async fn run_udp_port_forward(
             &pending_sniff,
             &key_locks,
             &mut last_pending_reap,
+            &mut pending_reap_task,
         )
         .await;
 
@@ -1009,8 +1031,9 @@ async fn spawn_udp_packet_handler(
         let _permit = permit;
         // 持锁方可能正在建会话（SOCKS5 建连最长 connect_timeout_secs），排队等锁的
         // 任务却各自占着一个并发许可；等太久不如直接丢包，把许可立刻还给别的 key。
-        // 建连期间仍占着一个许可，但并发建连数已被 UDP_MAX_SESSIONS 限住，许可池
-        // 不会被掏空；这里的上限只决定持锁方长期阻塞时，后续报文等多久就丢掉。
+        // 承诺只有两条：单个等待者最多等 1s；并发建连数被 UDP_MAX_SESSIONS 限住。
+        // 持锁方在建连期间仍占着一个许可，持续高负载下报文许可仍可能被占满，那时
+        // 新报文按 spawn_udp_packet_handler 的既有逻辑丢弃（debug 日志）。
         let _key_guard = match tokio::time::timeout(UDP_KEY_LOCK_WAIT, key_lock.lock()).await {
             Ok(guard) => guard,
             Err(_) => {

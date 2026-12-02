@@ -501,6 +501,12 @@ pub(crate) async fn reap_pending_udp_sniff(state: Arc<AppState>, pending_sniff: 
 
     // 批量 remove 并 flush
     for key in expired_keys {
+        // runtime 已关闭就停止冲刷，剩下的 pending 随 runtime 一起丢弃。
+        // 这里靠标志位而不是 abort 外层任务来加速退出：abort 会让
+        // get_or_create_udp_session 里唯一的 Creating→Ready 收尾逻辑消失。
+        if state.runtime.udp.closed.load(Ordering::SeqCst) {
+            break;
+        }
         if let Some((_, pending)) = pending_sniff.remove(&key) {
             debug!(
                 kind = ?pending.spec.key.kind,
