@@ -1009,10 +1009,26 @@ poll_outbounds() {
         # MAX_SAMPLE_AGE_MS 就仍然可用。
         #
         # REFRESH_URL 走 JSON 转义，别让 URL 里的引号把报文搞坏。
+        #
+        # 清单提取要单独看返回码：管道状态只反映 sort，json_outbound_tags 失败
+        # 会被吃掉；而且取不出任何 tag 时循环空转、rest_collect_samples 根本不会
+        # 跑，收尾看到计数没涨反而把已累积的失败清掉 —— "服务活着但一直没有数据"
+        # 就此永远不告警。空数组同样算不可用，与 rest_collect_samples 口径一致。
+        if ! raw_tags=$(json_outbound_tags "$JSON_FILE"); then
+            dbg "poll: PID=$pid cannot list outbound tags, retry next round"
+            count_api_failure "pid=$pid host=$host port=$port tag list failed"
+            continue
+        fi
+        if [ -z "$raw_tags" ]; then
+            dbg "poll: PID=$pid no usable outbound tag in payload, retry next round"
+            count_api_failure "pid=$pid host=$host port=$port no usable outbound tag"
+            continue
+        fi
+
         # IFS= 是必须的：默认 IFS 会把 tag 首尾的空白裁掉，而 tag 现在既要拼
         # 进 probe 的 URL、又要用来精确匹配采样（" foo " 会被裁成 foo，匹配
         # 不到原 tag，那条出站就漏报了）。
-        tags=$(json_outbound_tags "$JSON_FILE" | sort -u)
+        tags=$(printf '%s\n' "$raw_tags" | sort -u)
         printf '%s\n' "$tags" | while IFS= read -r probe_tag; do
             [ -n "$probe_tag" ] || continue
 
@@ -1068,8 +1084,8 @@ poll_outbounds() {
             done
         done
 
-        # 整轮都没出现 API 失败才清零：计数要反映的是"连续多少轮拿不到数据"，
-        # 单个 GET 成功不构成"这一轮是好的"。
+        # 整轮都没出现 API 失败才清零。计数的口径是"按失败事件递增、按全干净
+        # 的轮次清零"：一轮里失败两次就加二，同轮其它出站上报成功也不减。
         if [ "$(failure_count "$API_FAIL_FILE")" -eq "$fail_before" ]; then
             clear_api_failures
         fi
@@ -1092,7 +1108,13 @@ num_or() {
     fi
 }
 
-main() {
+# 数值型环境变量的统一校验，以及由它们派生的值。
+#
+# 抽成独立函数是为了单测能直接跑这段：main() 后面是无限循环，没法在里面断言。
+# 也正因为如此，顶层绝不能就地对这些值做算术 —— 它们可能还是非法值。
+apply_env_defaults() {
+    local interval
+
     # 上限只为挡住"配错成天文数字"：无限大等于永不超时，
     # 0 等于无间隔循环。正常部署的值离这些上界很远。
     interval=$(num_or "$REFRESH_INTERVAL" 30 86400)
@@ -1105,9 +1127,14 @@ main() {
 
     API_TIMEOUT=$(num_or "$API_TIMEOUT" 5 3600)
     PROBE_TIMEOUT_MS=$(num_or "$PROBE_TIMEOUT_MS" 8000 3600000)
-    # PROBE_TIMEOUT_MS 可能刚从非法值回退过，curl 侧超时跟着重算。
+    # curl 侧超时必须大于 PROBE_TIMEOUT_MS，否则 curl 先放弃、服务端那个超时
+    # 永远到不了。只能在这里算：PROBE_TIMEOUT_MS 刚被回退成合法值。
     PROBE_CLIENT_TIMEOUT=$((PROBE_TIMEOUT_MS / 1000 + 2))
     MAX_SAMPLE_AGE_MS=$(num_or "$MAX_SAMPLE_AGE_MS" 120000 86400000)
+}
+
+main() {
+    apply_env_defaults
 
     # 只走 RESTful API，三件依赖缺一不可，缺了就别假装在跑。
     command -v socat >/dev/null 2>&1 ||

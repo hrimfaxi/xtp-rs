@@ -457,11 +457,16 @@ PROBE_TIMEOUT_MS=8s STATS_REPORTER_TEST=1 sh -c '. "$1" && printf "ok\n"' sh \
     "$REPORTER_SH" > "$TMPDIR_TEST/bad-timeout.out" 2>&1
 check_eq '非法 PROBE_TIMEOUT_MS 时 source 不致命' 'ok' \
     "$(cat "$TMPDIR_TEST/bad-timeout.out")"
-check_eq '非法 PROBE_TIMEOUT_MS 时 main() 校验后才算 curl 超时' '8000 10' \
+check_eq '非法 PROBE_TIMEOUT_MS：apply_env_defaults 回退并派生 curl 超时' '8000 10' \
     "$(PROBE_TIMEOUT_MS=8s STATS_REPORTER_TEST=1 sh -c '
         . "$1" || exit 1
-        v=$(num_or "$PROBE_TIMEOUT_MS" 8000 3600000)
-        printf "%s %s\n" "$v" "$((v / 1000 + 2))"' sh "$REPORTER_SH")"
+        apply_env_defaults
+        printf "%s %s\n" "$PROBE_TIMEOUT_MS" "$PROBE_CLIENT_TIMEOUT"' sh "$REPORTER_SH")"
+check_eq '合法 PROBE_TIMEOUT_MS：curl 超时按 +2 秒派生' '3000 5' \
+    "$(PROBE_TIMEOUT_MS=3000 STATS_REPORTER_TEST=1 sh -c '
+        . "$1" || exit 1
+        apply_env_defaults
+        printf "%s %s\n" "$PROBE_TIMEOUT_MS" "$PROBE_CLIENT_TIMEOUT"' sh "$REPORTER_SH")"
 
 # ---------- JSON 取数 ----------
 detect_json_backend
@@ -672,7 +677,8 @@ EOF
     rest_api() {
         local n
 
-        printf '%s %s\n' "$4" "$5" >> "$POLL_ORDER"
+        # 第 7 个参数是 curl 侧超时：probe 必须传，GET 必须不传。
+        printf '%s %s timeout=%s\n' "$4" "$5" "${7:-none}" >> "$POLL_ORDER"
         [ "$4" = "GET" ] || return 0
 
         n=$(cat "$POLL_GET_N" 2>/dev/null)
@@ -684,7 +690,7 @@ EOF
             [ "$n" -eq "$bad" ] && return 1
         done
 
-        cat "$POLL_DIR/outbounds.json"
+        cat "${POLL_PAYLOAD:-$POLL_DIR/outbounds.json}"
         return 0
     }
 
@@ -707,11 +713,16 @@ EOF
     POLL_FAIL_GETS=
     poll_round
 
-    check_eq 'poll: 先取清单' 'GET /api/v1/outbounds' "$(head -1 "$POLL_ORDER")"
+    check_eq 'poll: 先取清单' 'GET /api/v1/outbounds timeout=none' \
+        "$(head -1 "$POLL_ORDER")"
     check_eq 'poll: 取数次数（1 次清单 + 每条出站 1 次）' '4' \
         "$(grep -c '^GET ' "$POLL_ORDER")"
     check_eq 'poll: 只探 URL 路径安全的 tag（带空格的跳过）' '2' \
         "$(grep -c '^POST ' "$POLL_ORDER")"
+    check_eq 'poll: probe 带独立的 curl 超时（第 7 个参数）' '2' \
+        "$(grep -c '^POST .* timeout=10$' "$POLL_ORDER")"
+    check_eq 'poll: GET 不传第 7 个参数（用 API_TIMEOUT）' '4' \
+        "$(grep -c '^GET .* timeout=none$' "$POLL_ORDER")"
     awk '/^POST / && (getline nxt) && nxt !~ /^GET / { bad = 1 }
          END { exit bad ? 1 : 0 }' "$POLL_ORDER"
     check_rc 'poll: 每次 probe 之后立刻取一次（不整批探完再读）' zero $?
@@ -735,6 +746,28 @@ EOF
     poll_round
     check_eq 'poll: 整轮干净时清零失败计数' '0' \
         "$(failure_count "$API_FAIL_FILE")"
+
+    # --- 清单取不出 tag 时不能算干净的一轮 ---
+    # 先累积一次失败，再让 GET 返回"是数组、但取不出任何 tag"的响应。这一轮
+    # 里 rest_collect_samples 根本不会跑，若收尾按"计数没涨"清零，已累积的
+    # 失败就被抹掉，"服务活着但一直没有数据"永远不告警。
+    printf '{"outbounds":[{"quality":{}}]}' > "$POLL_DIR/notag.json"
+    printf '{"outbounds":[]}' > "$POLL_DIR/empty.json"
+
+    for case in notag empty; do
+        : > "$POLL_ORDER"
+        : > "$POLL_SENT"
+        printf '0\n' > "$POLL_GET_N"
+        printf 'x' > "$API_FAIL_FILE"
+        POLL_PAYLOAD="$POLL_DIR/$case.json"
+        poll_outbounds
+
+        check_eq "poll: 清单 $case 时不清零、并再记一次失败" '2' \
+            "$(failure_count "$API_FAIL_FILE")"
+        check_eq "poll: 清单 $case 时不 probe 也不上报" '0/0' \
+            "$(grep -c '^POST ' "$POLL_ORDER")/$(wc -l < "$POLL_SENT" | tr -d ' ')"
+    done
+    POLL_PAYLOAD=
 fi
 
 # ---------- 真 jsonfilter 后端 ----------
