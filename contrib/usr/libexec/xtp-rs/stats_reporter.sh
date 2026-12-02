@@ -2,15 +2,17 @@
 
 # 只走 RESTful API 的性能上报 daemon（logread 模式已移除）。
 #
-# 数据来源只有 ShadowQUIC 的 REST API，一轮的顺序是：
+# 数据来源只有 ShadowQUIC 的 REST API。取采样只有"一次拿全部出站"这一个端点
+# （没有 `GET /api/v1/outbounds/<tag>`），probe 则是一次一条，所以一轮是：
 #
-#   1. GET  /api/v1/outbounds              取出站清单；
-#   2. POST /api/v1/outbounds/<tag>/probe   逐个喂流量，触发采样刷新；
-#   3. GET  /api/v1/outbounds              再取一次，读刚刷新的采样并上报。
+#   1. GET  /api/v1/outbounds                取出站清单；
+#   2. 对每个 tag 重复：POST .../<tag>/probe → GET /api/v1/outbounds
+#      → 只解析该 tag → 上报。
 #
-# probe 必须排在取采样之前：采样由 probe 触发的 print_stats 写入，且随连接
-# 一起失效（ShadowQUIC 的连接空闲 30 秒即断开），先读后探读到的是上一轮的
-# 旧采样，往往已经过期。
+# 每条都"探完立刻读"，而不是"整批探完再读"。probe 是同步的，失败的必须等满
+# 超时，整批的累计耗时能把读取推后几十秒；而采样随连接一起失效（ShadowQUIC
+# 的连接空闲 30 秒即断开），推后太久，排在前面的出站就白探了。逐条交替时
+# probe 到读之间只隔一次本机 GET（实测 2ms），前后哪条 probe 卡多久都不影响。
 #
 # 因此每个 ShadowQUIC 进程的配置里都必须有顶层 `restful-api:` 段：没有这一段，
 # 或者这一段解析不出来，一律报错退出 —— 这个版本没有日志回落路径，静默跳过
@@ -28,10 +30,12 @@ REFRESH_INTERVAL="${REFRESH_INTERVAL:-30}"   # 取数 / 喂流量周期（秒）
 REFRESH_URL="${REFRESH_URL:-http://cp.cloudflare.com/generate_204}"   # 探测目标 URL
 
 API_TIMEOUT="${API_TIMEOUT:-5}"                    # 单个 API 请求超时（秒）
-# probe 喂流量超时（毫秒）。冷连接要现做一次 QUIC 握手再走一个 HTTP 往返，
-# 实测 0.5~2.1 秒：3000 会把本可成功的 probe 判死，而 probe 一失败采样就
-# 不刷新、该出站整轮不上报。
+# probe 喂流量超时（毫秒），传给 ShadowQUIC 的 probe 端点。冷连接要现做一次
+# QUIC 握手再走一个 HTTP 往返，实测成功的在 0.23~1.7 秒之间，为抖动留余量。
 PROBE_TIMEOUT_MS="${PROBE_TIMEOUT_MS:-8000}"
+# probe 的 curl 侧超时（秒）。必须大于 PROBE_TIMEOUT_MS，否则 curl 先放弃、
+# 服务端那个超时永远到不了。main() 校验完 PROBE_TIMEOUT_MS 后会重算。
+PROBE_CLIENT_TIMEOUT=$((PROBE_TIMEOUT_MS / 1000 + 2))
 # 采样超过该年龄就不上报，避免隧道空闲或 probe 失败时反复推同一份过期数据。
 MAX_SAMPLE_AGE_MS="${MAX_SAMPLE_AGE_MS:-120000}"
 
@@ -711,10 +715,14 @@ $1
 EOF
 }
 
-# 调用 API：rest_api <host> <port> <secret> <method> <path> [body]
+# 调用 API：rest_api <host> <port> <secret> <method> <path> [body] [timeout]
 # 成功时输出响应体，失败返回非零。
+# timeout 是 curl 侧的 --max-time（秒），省略时用 $API_TIMEOUT。probe 要传
+# 更大的值：它的服务端超时（PROBE_TIMEOUT_MS）比 API_TIMEOUT 长，客户端先
+# 放弃的话服务端那个超时永远到不了。
 rest_api() {
     local host="$1" port="$2" secret="$3" method="$4" path="$5" body="$6"
+    local timeout="${7:-$API_TIMEOUT}"
     local url
 
     # 通配监听地址不可直连，改用回环。
@@ -733,7 +741,7 @@ rest_api() {
     # Bearer secret）会被送进代理，既失败又泄露凭据。
     set -- curl --silent --show-error --fail \
         --noproxy '*' \
-        --max-time "$API_TIMEOUT" -X "$method" "$url"
+        --max-time "$timeout" -X "$method" "$url"
 
     if [ -n "$secret" ]; then
         set -- "$@" -H "Authorization: Bearer $secret"
@@ -751,11 +759,12 @@ rest_api() {
 #   <tag>\t<link>\t<rtt>\t<lost>\t<sent>\t<mtu>\t<sample_age_ms>
 #
 # 全部字段都已校验成合法数值、tag 不含控制字符，调用方可以直接拼 JSON。
+# 给了 only 就只产出该 tag 的采样（结构校验照做，只是不解析其它出站的字段）。
 # 返回非零表示响应结构与预期不一致（长度对不上、有出站取不出 tag），
 # 本轮放弃上报 —— 宁可少报一轮，也不要把错位的数据报上去，
 # 或者把"无法解析的响应"当成"没有数据要报"。
 rest_collect_samples() {
-    local file="$1"
+    local file="$1" only="${2:-}"
     local n n_tags idx base tag link p age rtt lost sent mtu identified
 
     n=$(json_array_len "$file" outbounds)
@@ -801,6 +810,13 @@ rest_collect_samples() {
                 ;;
         esac
         identified=$((identified + 1))
+
+        # 只要一个 tag 时（逐条 probe 完立刻读），其它出站跳过逐字段取数：
+        # 16 条全量解析一次约 267ms、约 178 次 jsonfilter 调用，只解析目标
+        # 那条约 66ms。identified 照常数满，结构交叉校验不受影响。
+        if [ -n "$only" ] && [ "$tag" != "$only" ]; then
+            continue
+        fi
 
         # sq_conn_stats 整块为 null 时（该出站此刻没有活着的连接，或刚重连
         # 还没采过样）连 sample_age_ms 一起没有：没有采样就无从判断新鲜度，
@@ -870,8 +886,8 @@ tag_url_safe() {
     esac
 }
 
-# 取一次 /api/v1/outbounds 并把响应落到 $JSON_FILE。成功返回 0，失败返回
-# 非零并计入该 pid 的 API 失败计数。
+# 取一次 /api/v1/outbounds 并把响应落到 $JSON_FILE。成功返回 0（并清掉该 pid
+# 的 API 失败计数），失败返回非零并计入计数。
 #
 # 先看 curl 自己的退出码，再看 JSON 是否完整可用：超时前收到的半截响应可以
 # "非空但不可用"，只凭非空判断会把一次失败当成 API 可用。两种失败都走计数 +
@@ -893,6 +909,7 @@ fetch_outbounds() {
         return 1
     fi
 
+    clear_api_failures
     return 0
 }
 
@@ -962,67 +979,70 @@ poll_outbounds() {
         # 第一遍取数只为拿到出站 tag 清单：probe 要按 tag 逐个发。
         fetch_outbounds "$host" "$port" "$secret" "$pid" || continue
 
-        # 先 probe 再取采样。采样由 probe 触发的 print_stats 写入，且随连接
-        # 一起失效（空闲 30 秒即断开），所以必须在读之前喂流量；先读后探读到
-        # 的是上一轮的旧采样，往往已经过期，出站会被整条跳过。每个出站都探：
-        # 采样正是靠 probe 刷新的，冷启动时没有任何采样，走的也是这条路。
+        # 逐条"探一条、取一条、报一条"。probe 是同步的，失败的要等满超时；
+        # 整批探完再统一取数的话，排在前面的出站要等完后面所有 probe，几条
+        # 超时就能把等待推过 ShadowQUIC 的 30 秒空闲超时，采样随之消失。
+        # 逐条交替时 probe 到读之间只隔一次本机 GET（实测 2ms）。
+        #
+        # 每个出站都探：采样正是靠 probe 刷新的，冷启动时没有任何采样，走的
+        # 也是这条路。probe 失败也照样读一次 —— 旧采样只要还在、还没过
+        # MAX_SAMPLE_AGE_MS 就仍然可用。
         #
         # REFRESH_URL 走 JSON 转义，别让 URL 里的引号把报文搞坏。
-        json_outbound_tags "$JSON_FILE" | sort -u | while read -r tag; do
-            [ -n "$tag" ] || continue
-            if ! tag_url_safe "$tag"; then
-                dbg "poll: skip probe for tag=$tag (not URL-path safe)"
-                continue
+        tags=$(json_outbound_tags "$JSON_FILE" | sort -u)
+        printf '%s\n' "$tags" | while read -r probe_tag; do
+            [ -n "$probe_tag" ] || continue
+
+            if tag_url_safe "$probe_tag"; then
+                rest_api "$host" "$port" "$secret" POST \
+                    "/api/v1/outbounds/$probe_tag/probe" \
+                    "{\"url\":\"$(json_escape "$REFRESH_URL")\",\"timeout_ms\":$PROBE_TIMEOUT_MS}" \
+                    "$PROBE_CLIENT_TIMEOUT" \
+                    >/dev/null ||
+                    dbg "poll: probe failed tag=$probe_tag (ignored)"
+            else
+                dbg "poll: skip probe for tag=$probe_tag (not URL-path safe)"
             fi
-            rest_api "$host" "$port" "$secret" POST \
-                "/api/v1/outbounds/$tag/probe" \
-                "{\"url\":\"$(json_escape "$REFRESH_URL")\",\"timeout_ms\":$PROBE_TIMEOUT_MS}" \
-                >/dev/null ||
-                dbg "poll: probe failed tag=$tag (ignored)"
-        done
 
-        # 再取一次，这次读到的是本轮 probe 刚刷新的采样。
-        fetch_outbounds "$host" "$port" "$secret" "$pid" || continue
+            fetch_outbounds "$host" "$port" "$secret" "$pid" || continue
 
-        samples=$(rest_collect_samples "$JSON_FILE")
-        if [ $? -ne 0 ]; then
-            dbg "poll: PID=$pid API payload has unexpected shape, retry next round"
-            count_api_failure "pid=$pid host=$host port=$port unexpected payload shape"
-            continue
-        fi
-
-        clear_api_failures
-        dbg "poll: PID=$pid API ok at $host:$port"
-
-        printf '%s\n' "$samples" | while IFS='	' read -r tag link rtt lost sent mtu age; do
-            [ -n "$tag" ] || continue
-
-            if is_age_stale "$age" "$MAX_SAMPLE_AGE_MS"; then
-                dbg "poll: skip stale sample tag=$tag link=$link age_ms=$age"
+            samples=$(rest_collect_samples "$JSON_FILE" "$probe_tag")
+            if [ $? -ne 0 ]; then
+                dbg "poll: PID=$pid API payload has unexpected shape, retry next round"
+                count_api_failure "pid=$pid host=$host port=$port unexpected payload shape"
                 continue
             fi
 
-            loss_rate=$(loss_rate_from "$lost" "$sent")
-            # 兜底：上面已按位数挡住会算出 nan/inf 的输入，这里再确认
-            # 结果本身是纯十进制数，免得把 "-nan" 之类拼进报文。
-            case "$loss_rate" in
-                ''|*[!0-9.]*)
-                    dbg "poll: tag=$tag link=$link invalid loss_rate=$loss_rate, skipped"
+            printf '%s\n' "$samples" | while IFS='	' read -r tag link rtt lost sent mtu age; do
+                [ -n "$tag" ] || continue
+
+                if is_age_stale "$age" "$MAX_SAMPLE_AGE_MS"; then
+                    dbg "poll: skip stale sample tag=$tag link=$link age_ms=$age"
                     continue
-                    ;;
-            esac
-            upstream_id="${cfg_name}_${tag}"
+                fi
 
-            json_string=$(build_report_json \
-                "$upstream_id" "$pid" "$rtt" "$loss_rate" "$mtu" "$link")
-            if [ $? -ne 0 ] || [ -z "$json_string" ]; then
-                dbg "poll: ERROR cannot build report for $upstream_id"
-                continue
-            fi
+                loss_rate=$(loss_rate_from "$lost" "$sent")
+                # 兜底：上面已按位数挡住会算出 nan/inf 的输入，这里再确认
+                # 结果本身是纯十进制数，免得把 "-nan" 之类拼进报文。
+                case "$loss_rate" in
+                    ''|*[!0-9.]*)
+                        dbg "poll: tag=$tag link=$link invalid loss_rate=$loss_rate, skipped"
+                        continue
+                        ;;
+                esac
+                upstream_id="${cfg_name}_${tag}"
 
-            dbg "poll: reporting $json_string"
-            send_json "$json_string" ||
-                dbg "poll: ERROR failed to report $upstream_id"
+                json_string=$(build_report_json \
+                    "$upstream_id" "$pid" "$rtt" "$loss_rate" "$mtu" "$link")
+                if [ $? -ne 0 ] || [ -z "$json_string" ]; then
+                    dbg "poll: ERROR cannot build report for $upstream_id"
+                    continue
+                fi
+
+                dbg "poll: reporting $json_string"
+                send_json "$json_string" ||
+                    dbg "poll: ERROR failed to report $upstream_id"
+            done
         done
     done
 
@@ -1056,6 +1076,8 @@ main() {
 
     API_TIMEOUT=$(num_or "$API_TIMEOUT" 5 3600)
     PROBE_TIMEOUT_MS=$(num_or "$PROBE_TIMEOUT_MS" 8000 3600000)
+    # PROBE_TIMEOUT_MS 可能刚从非法值回退过，curl 侧超时跟着重算。
+    PROBE_CLIENT_TIMEOUT=$((PROBE_TIMEOUT_MS / 1000 + 2))
     MAX_SAMPLE_AGE_MS=$(num_or "$MAX_SAMPLE_AGE_MS" 120000 86400000)
 
     # 只走 RESTful API，三件依赖缺一不可，缺了就别假装在跑。
