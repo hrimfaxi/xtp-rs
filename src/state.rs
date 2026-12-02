@@ -265,12 +265,14 @@ fn normalize_domain(domain: Option<&str>) -> Option<String> {
     domain.map(canonical_domain)
 }
 
-/// Key = (目标 IP, 规范化域名)。域名为 None 表示 sniff 前的 IP-only 判定。
-/// 仅缓存由 IP 规则（force_socks5_ips / force_direct_ips / direct_countries）和
-/// GeoIP 得出的结果；key 仍包含规范化域名以区分不同调用上下文。
-/// 域名规则（force_*_domains / geosite）在 cache 之前执行且不写缓存。
+/// Key = 目标 IP。
+///
+/// 只缓存完全由 IP 决定的结果（force_socks5_ips / force_direct_ips /
+/// direct_countries / GeoIP）：域名规则在 cache 之前执行且不写缓存，所以同一
+/// 个 IP 无论带不带域名、带哪个域名，落进缓存的值都一样，key 里放域名只会
+/// 让一条连接（sniff 前后各判一次）写成两条。
 /// Value = (是否直连, 写入时间)。
-type DirectCache = DashMap<(IpAddr, Option<String>), (bool, Instant)>;
+type DirectCache = DashMap<IpAddr, (bool, Instant)>;
 
 /// Key = (客户端 IP, 目标 IP, 规范化域名)。需要客户端 IP 是因为 upstream 选择
 /// 依赖 client_routes / client_domain_routes / client_dst_ip_routes，不同客户端可能路由到不同分组。
@@ -539,11 +541,6 @@ impl AppState {
         }
 
         let cache_active = !self.route_cache_ttl.is_zero();
-        let normalized = if cache_active {
-            normalize_domain(domain)
-        } else {
-            None
-        };
 
         // 域名规则：force_socks5_domains > force_direct_domains > geosite
         // 不经过 cache，每次请求都完整执行
@@ -579,13 +576,12 @@ impl AppState {
 
         // IP 规则：先查 cache（缓存 IP-only 决策），再执行显式 IP 规则
         if cache_active {
-            let key = (ip, normalized.clone());
-            if let Some(entry) = self.direct_cache.get(&key) {
+            if let Some(entry) = self.direct_cache.get(&ip) {
                 if self.cache_now().saturating_duration_since(entry.1) < self.route_cache_ttl {
                     return entry.0;
                 }
                 drop(entry);
-                self.direct_cache.remove(&key);
+                self.direct_cache.remove(&ip);
             }
         }
 
@@ -613,20 +609,19 @@ impl AppState {
         };
 
         if cache_active {
-            self.direct_cache_insert_with_key(ip, normalized, result);
+            self.direct_cache_insert(ip, result);
         }
         result
     }
 
-    fn direct_cache_insert_with_key(&self, ip: IpAddr, normalized: Option<String>, direct: bool) {
+    fn direct_cache_insert(&self, ip: IpAddr, direct: bool) {
         if self.direct_cache.len() >= self.config.route_cache_max {
             let ttl = self.route_cache_ttl;
             let now = self.cache_now();
             self.direct_cache
                 .retain(|_, v| now.saturating_duration_since(v.1) < ttl);
         }
-        self.direct_cache
-            .insert((ip, normalized), (direct, self.cache_now()));
+        self.direct_cache.insert(ip, (direct, self.cache_now()));
     }
 
     pub fn get_cached_upstream(
@@ -2294,12 +2289,26 @@ addr = "127.0.0.1:1080"
         state.force_socks5_domains = DomainSet::compile(&[".proxy.example".to_string()]);
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
         state.should_direct(ip, Some("a.proxy.example"));
-        assert!(
-            state
-                .direct_cache
-                .get(&(ip, Some("a.proxy.example".to_string())))
-                .is_none()
-        );
+        assert!(state.direct_cache.get(&ip).is_none());
+    }
+
+    /// 同一个目标 IP 在 sniff 前后各判一次（先 None、后带域名），缓存只该有一条：
+    /// 缓存值完全由 IP 与配置决定，域名规则在 cache 之前就已返回。
+    #[test]
+    fn direct_cache_has_one_entry_per_ip_regardless_of_domain() {
+        let mut state = minimal_app_state();
+        state.route_cache_ttl = Duration::from_secs(5);
+        state.config.direct_local_ip = true;
+
+        let ip: IpAddr = "10.1.2.3".parse().unwrap();
+        let first = state.should_direct(ip, None);
+        let second = state.should_direct(ip, Some("a.example.com"));
+        let third = state.should_direct(ip, Some("b.example.com"));
+
+        assert_eq!(first, second);
+        assert_eq!(second, third);
+        assert_eq!(state.direct_cache.len(), 1);
+        assert!(state.direct_cache.contains_key(&ip));
     }
 
     #[test]
@@ -2310,10 +2319,7 @@ addr = "127.0.0.1:1080"
 
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
         // 人为注入与域名规则冲突的缓存条目（缓存说代理，域名规则说直连）
-        state.direct_cache.insert(
-            (ip, Some("a.direct.example".to_string())),
-            (false, Instant::now()),
-        );
+        state.direct_cache.insert(ip, (false, Instant::now()));
         // 域名规则在 cache 之前执行，应返回直连
         assert!(state.should_direct(ip, Some("a.direct.example")));
     }
@@ -2326,10 +2332,7 @@ addr = "127.0.0.1:1080"
 
         let ip: IpAddr = "10.0.0.1".parse().unwrap();
         // 缓存认为直连，但域名规则要求代理
-        state.direct_cache.insert(
-            (ip, Some("a.proxy.example".to_string())),
-            (true, Instant::now()),
-        );
+        state.direct_cache.insert(ip, (true, Instant::now()));
         assert!(!state.should_direct(ip, Some("a.proxy.example")));
     }
 
