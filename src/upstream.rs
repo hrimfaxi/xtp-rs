@@ -29,6 +29,16 @@ const DEFAULT_QUIC_STALE_SECS: u64 = 180;
 /// 最低分数，避免分数归零导致 upstream 被"饿死"无法被选中更新。
 const MINIMAL_SCORE: u32 = 10;
 
+/// 按"安静了多久"线性衰减分数：`elapsed >= stale_secs` 落到底分 `MINIMAL_SCORE`，
+/// 其余按剩余时间比例。只减不增（末尾 `min(score)`），不会把已低于底分的值抬上去。
+fn decay_score(score: u32, elapsed_secs: u64, stale_secs: u64) -> u32 {
+    if elapsed_secs >= stale_secs {
+        return score.min(MINIMAL_SCORE);
+    }
+    let factor = (stale_secs - elapsed_secs) as f64 / stale_secs as f64;
+    ((score as f64 * factor) as u32).clamp(score.min(MINIMAL_SCORE), score)
+}
+
 /// 只有探针分、没有吞吐样本时的分数上限（组内没有任何实测样本时的默认值）。
 /// 探针只测 RTT/丢包/MTU，与吞吐相关性弱；不设上限会让一条从未跑过数据的
 /// 链路凭探针分拿到最高权重，把新连接全部吸走，而它自己永远拿不到吞吐样本。
@@ -51,10 +61,10 @@ const ACTIVE_CONN_MIN_BYTES: u64 = 1024 * 4;
 /// MiB/s → Mbps 的换算系数（1 MiB/s = 8.388608 Mbps，十进制 Mbps）。
 const MIB_TO_MBPS: f64 = 8.0 * 1024.0 * 1024.0 / 1_000_000.0;
 
-/// FdSample.last_recv 的"尚未建立基线"哨兵值。
-/// 不能用 0：新连接第一次采样时可能还没收到任何字节（握手/TTFB 阶段），
-/// 若把 0 既当"未初始化"又当合法基线，下个窗口收到的突发会被永久跳过。
-const UNINIT_RECV: u64 = u64::MAX;
+/// FdSample 计数基线的"尚未建立基线"哨兵值。
+/// 不能用 0：新连接第一次采样时可能还没收到/发出任何字节（握手/TTFB 阶段），
+/// 若把 0 既当"未初始化"又当合法基线，下个窗口的突发会被永久跳过。
+const UNINIT_BYTES: u64 = u64::MAX;
 
 /// pick 时对未初始化（无任何测量样本）upstream 的探索概率。
 /// 保证新链路能分到流量产生吞吐/探针样本，打破"无样本→无分数→无流量"的饥饿循环。
@@ -137,6 +147,9 @@ impl fmt::Display for UpstreamStrategy {
 struct FdSample {
     fd: std::os::fd::RawFd,
     last_recv: AtomicU64,
+    /// 上次读到的累计已发送（已被对端 ACK）字节。只用来判断"有没有请求发出去"，
+    /// 不参与速率计算：这个 socket 的上行是 loopback，量不出远端上行带宽。
+    last_acked: AtomicU64,
 }
 
 /// 一条被追踪连接的凭据。持有期间该 upstream 的活跃连接数计入这一条，
@@ -203,6 +216,9 @@ pub struct Upstream {
     // 实测吞吐速率：两种评分模式都记录，相对模式用于归一化，绝对模式只供分数表展示
     throughput_rate_mibs: AtomicU64, // 最近实测吞吐速率（MiB/s，存 f64 bits，EMA）
     throughput_updated_secs: AtomicU64, // 吞吐速率最后更新时间（秒）
+    /// "有请求发出、却一直没有任何字节回来"的起始时刻（秒），0 = 没有这种证据。
+    /// 用于区分两种外观相同的状态：链路空闲（没人用）和链路黑洞（用了但远端不通）。
+    no_reply_since_secs: AtomicU64,
 
     // 连续探针质量：仅相对归一化评分（enable_relative_scoring 开启时）使用。
     // 上下行必须分开存：Brutal 拥塞控制会主动制造下行丢包，两向质量能差一个数量级，
@@ -260,6 +276,7 @@ impl Upstream {
             unmeasured_cap: AtomicU32::new(UNMEASURED_SCORE_CAP),
             throughput_rate_mibs: AtomicU64::new(0),
             throughput_updated_secs: AtomicU64::new(0),
+            no_reply_since_secs: AtomicU64::new(0),
             probe_quality_up: AtomicU64::new(0),
             probe_quality_up_secs: AtomicU64::new(0),
             probe_quality_down: AtomicU64::new(0),
@@ -295,17 +312,183 @@ impl Upstream {
     pub fn track(self: &Arc<Self>, fd: std::os::fd::RawFd) -> ConnToken {
         let alive = Arc::new(());
         let weak = Arc::downgrade(&alive);
+        // 登记时立刻建立基线，而不是等第一次采样（最长 2s 后）再建立：
+        // 短请求的连接往往在被采到之前就把请求发完并收到响应，"发了请求但没回包"
+        // 的最典型形态正好落在这一窗口里，等第一次采样才建基线会让它们永远看不到
+        // 上行字节，黑洞检测形同虚设。
+        let (base_recv, base_acked) = match get_tcp_info_ext_raw(fd) {
+            Some(info) => (info.tcpi_bytes_received, info.tcpi_bytes_acked),
+            None => (UNINIT_BYTES, UNINIT_BYTES),
+        };
         self.lock_registry().push((
             weak,
             Arc::new(FdSample {
                 fd,
-                last_recv: AtomicU64::new(UNINIT_RECV),
+                last_recv: AtomicU64::new(base_recv),
+                last_acked: AtomicU64::new(base_acked),
             }),
         ));
         self.active_conns.fetch_add(1, Ordering::Relaxed);
         ConnToken {
             up: Arc::clone(self),
             _alive: alive,
+        }
+    }
+
+    /// 跑一个采样窗口：刷新每个被追踪连接的 TCP_INFO 增量，维护"发了没回"判据，
+    /// 更新实测速率与 TCP 分数。
+    ///
+    /// 独立成同步方法，一是让 2s 的定时循环只剩调度，二是这条路径（登记连接 →
+    /// 发出请求 → 迟迟没有回包 → 跑一轮窗口）能直接被单测覆盖。
+    fn sample_window(self: &Arc<Self>, relative_mode: bool) {
+        // 1. 锁内：清理失效条目并收集快照
+        let entries: Vec<_> = {
+            let mut reg = self.lock_registry();
+            let mut entries = Vec::with_capacity(reg.len());
+            reg.retain(|(weak, sample)| {
+                if let Some(token) = weak.upgrade() {
+                    entries.push((token, Arc::clone(sample)));
+                    true
+                } else {
+                    false
+                }
+            });
+            entries
+        };
+
+        // 2. 锁外：对快照中的 fd 做 getsockopt（best-effort，fd 可能已被复用）。
+        //    按 fd 自己算本窗口增量：只有真在传数据的连接才进速率分母。
+        //    这样既能排除大量空闲 keep-alive 的稀释，也不会像聚合总量那样
+        //    "被选得越多分越高"。
+        // 只统计下行字节。上行方向在这个 socket 上是 loopback：tcpi_bytes_acked
+        // 反映的是本机 SOCKS5 进程多快把数据抽进自己的发送缓冲（受 shadowquic
+        // 的 send-window 支配），与远端上行带宽无关。
+        let (sum_d, sum_sq, active, alive, sent_any, recv_any) = {
+            let mut sum_d = 0u128;
+            let mut sum_sq = 0u128;
+            let mut active = 0usize;
+            let mut alive = 0usize;
+            let mut sent_any = false;
+            let mut recv_any = false;
+            for (_token, sample) in &entries {
+                let Some(info) = get_tcp_info_ext_raw(sample.fd) else {
+                    continue;
+                };
+                alive += 1;
+                let cur = info.tcpi_bytes_received;
+                let prev = sample.last_recv.swap(cur, Ordering::Relaxed);
+                // 上行只用来判断"本窗口有没有请求发出去"，不参与速率。
+                // 阈值取 >0 而不是 ACTIVE_CONN_MIN_BYTES：普通的网页请求每窗口
+                // 只有一两 KB，用 4 KiB 当门槛会漏掉最常见的黑洞场景。
+                let cur_acked = info.tcpi_bytes_acked;
+                let prev_acked = sample.last_acked.swap(cur_acked, Ordering::Relaxed);
+                if prev_acked != UNINIT_BYTES && cur_acked > prev_acked {
+                    sent_any = true;
+                }
+                // 首次采样只建立基线，本轮不产生增量
+                if prev == UNINIT_BYTES {
+                    continue;
+                }
+                let delta = cur.saturating_sub(prev);
+                if delta > 0 {
+                    recv_any = true;
+                }
+                if delta >= ACTIVE_CONN_MIN_BYTES {
+                    active += 1;
+                    sum_d += delta as u128;
+                    sum_sq += (delta as u128) * (delta as u128);
+                }
+            }
+            (sum_d, sum_sq, active, alive, sent_any, recv_any)
+        };
+
+        if alive == 0 {
+            return;
+        }
+
+        let now = now_secs();
+        let prev_secs = self.last_check_secs.swap(now, Ordering::Relaxed);
+        let delta_secs = now.saturating_sub(prev_secs).max(1);
+
+        // 黑洞判据：有请求发出去、本窗口却一个字节都没回来。
+        // 与"链路空闲"的区别在这里——空闲时 sent_any 为假，什么都不会发生。
+        //
+        // 已知误判：整条链路只有**上行**流量、且服务端一个字节都不回（推流、
+        // 单向上报），持续超过 quic_stale_secs 会被当成黑洞衰减；收到任何一个
+        // 回包字节即恢复。
+        //
+        // 不受影响的两类：
+        //   - 纯下载：纯 ACK 是头部不带载荷，不计入 tcpi_bytes_acked，
+        //     sent_any 恒假；
+        //   - 有应用层应答的上传（rclone/HTTP 断点续传的 308、各类 ack）：只要
+        //     回来一个字节，recv_any 就为真、标记立刻清除。
+        //
+        // 连接全部关闭后标记**不清**：那种情况多半是客户端等不到响应放弃了，
+        // 清掉会让黑洞链路立刻回到旧高分、再来一轮，反而拖长发现时间。代价是
+        // 健康链路遇到一次超长请求后再空闲，也会被衰减，直到下一次有回包。
+        if recv_any {
+            // 有任何一个字节回来就立刻清掉，恢复正常评分。这里必须用"有没有下行
+            // 字节"而不是 active（≥4 KiB）：rclone/HTTP 断点续传这类上传，每个
+            // chunk 只回一句 308（几百字节），永远够不到 4 KiB；用 active 判断会
+            // 把正常的大文件上传当成黑洞。
+            self.no_reply_since_secs.store(0, Ordering::Relaxed);
+        } else if sent_any && self.no_reply_since_secs.load(Ordering::Relaxed) == 0 {
+            self.no_reply_since_secs.store(now, Ordering::Relaxed);
+        }
+
+        // 没有连接在本窗口真正传数据：本轮无样本，保留上一次实测值。
+        if active == 0 || sum_d < 1024 * 16 {
+            return;
+        }
+
+        // 字节加权的下行速率：等价于"每条连接的速率，按它搬了多少字节加权"。
+        // 结果接近高流量流的速率，既不被大量小请求拉低，也不随并发数放大。
+        let mib_per_sec = byte_weighted_mib_per_sec(sum_d, sum_sq, delta_secs);
+        // 绝对模式用的"代表性连接本窗口字节数"，单连接时等于该连接自身总量
+        let weighted_bytes = (sum_sq / sum_d).min(u64::MAX as u128) as u64;
+        let speed_mbps = mib_per_sec * MIB_TO_MBPS;
+        let delta_mib = format!("{:.2}", sum_d as f64 / 1024.0 / 1024.0);
+
+        // 实测速率与评分口径无关：两种模式都记录 EMA，供分数表的 rate 列展示。
+        let old_rate = load_f64(&self.throughput_rate_mibs);
+        let last = self.throughput_updated_secs.load(Ordering::Relaxed);
+        let new_rate = blend_rate_mibs(old_rate, last, now, self.quic_stale_secs(), mib_per_sec);
+        store_f64(&self.throughput_rate_mibs, new_rate);
+        self.throughput_updated_secs.store(now, Ordering::Relaxed);
+
+        if relative_mode {
+            // 相对模式：只记录实测速率，不直接写 tcp_score。
+            // tcp_score 由 run_relative_score_task 统一做组内归一化后写入。
+            debug!(
+                id = %self.id,
+                alias = %self.alias_label(),
+                alive = alive,
+                active = active,
+                delta_mib = %delta_mib,
+                speed_mbps = speed_mbps,
+                rate_mbps = new_rate * MIB_TO_MBPS,
+                "upstream per-active-conn rate (relative mode)"
+            );
+        } else if let Some(raw) =
+            calc_throughput_score(weighted_bytes, Duration::from_secs(delta_secs))
+        {
+            let old = self.tcp_score.load(Ordering::Relaxed);
+            // 50/50，历史与新数据同等权重
+            let blended = (old * 5 + raw * 5) / 10;
+
+            self.tcp_score.store(blended, Ordering::Relaxed);
+            self.tcp_score_initialized.store(true, Ordering::Relaxed);
+            debug!(
+                id = %self.id,
+                alias = %self.alias_label(),
+                alive = alive,
+                active = active,
+                delta_mib = %delta_mib,
+                speed_mbps = speed_mbps,
+                rate_mbps = new_rate * MIB_TO_MBPS,
+                score = blended,
+                "upstream per-active-conn score"
+            );
         }
     }
 
@@ -318,117 +501,7 @@ impl Upstream {
                 _ = cancel.cancelled() => break,
                 _ = interval.tick() => {},
             }
-            // 1. 锁内：清理失效条目并收集快照
-            let entries: Vec<_> = {
-                let mut reg = self.lock_registry();
-                let mut entries = Vec::with_capacity(reg.len());
-                reg.retain(|(weak, sample)| {
-                    if let Some(token) = weak.upgrade() {
-                        entries.push((token, Arc::clone(sample)));
-                        true
-                    } else {
-                        false
-                    }
-                });
-                entries
-            };
-
-            // 2. 锁外：对快照中的 fd 做 getsockopt（best-effort，fd 可能已被复用）。
-            //    按 fd 自己算本窗口增量：只有真在传数据的连接才进速率分母。
-            //    这样既能排除大量空闲 keep-alive 的稀释，也不会像聚合总量那样
-            //    "被选得越多分越高"。
-            // 只统计下行字节。上行方向在这个 socket 上是 loopback：tcpi_bytes_acked
-            // 反映的是本机 SOCKS5 进程多快把数据抽进自己的发送缓冲（受 shadowquic
-            // 的 send-window 支配），与远端上行带宽无关。
-            let (sum_d, sum_sq, active, alive) = {
-                let mut sum_d = 0u128;
-                let mut sum_sq = 0u128;
-                let mut active = 0usize;
-                let mut alive = 0usize;
-                for (_token, sample) in &entries {
-                    let Some(info) = get_tcp_info_ext_raw(sample.fd) else {
-                        continue;
-                    };
-                    alive += 1;
-                    let cur = info.tcpi_bytes_received;
-                    let prev = sample.last_recv.swap(cur, Ordering::Relaxed);
-                    // 首次采样只建立基线，本轮不产生增量
-                    if prev == UNINIT_RECV {
-                        continue;
-                    }
-                    let delta = cur.saturating_sub(prev);
-                    if delta >= ACTIVE_CONN_MIN_BYTES {
-                        active += 1;
-                        sum_d += delta as u128;
-                        sum_sq += (delta as u128) * (delta as u128);
-                    }
-                }
-                (sum_d, sum_sq, active, alive)
-            };
-
-            if alive == 0 {
-                continue;
-            }
-
-            let now = now_secs();
-            let prev_secs = self.last_check_secs.swap(now, Ordering::Relaxed);
-            let delta_secs = now.saturating_sub(prev_secs).max(1);
-
-            // 没有连接在本窗口真正传数据：本轮无样本，保留上一次实测值。
-            if active == 0 || sum_d < 1024 * 16 {
-                continue;
-            }
-
-            // 字节加权的下行速率：等价于"每条连接的速率，按它搬了多少字节加权"。
-            // 结果接近高流量流的速率，既不被大量小请求拉低，也不随并发数放大。
-            let mib_per_sec = byte_weighted_mib_per_sec(sum_d, sum_sq, delta_secs);
-            // 绝对模式用的"代表性连接本窗口字节数"，单连接时等于该连接自身总量
-            let weighted_bytes = (sum_sq / sum_d).min(u64::MAX as u128) as u64;
-            let speed_mbps = mib_per_sec * MIB_TO_MBPS;
-            let delta_mib = format!("{:.2}", sum_d as f64 / 1024.0 / 1024.0);
-
-            // 实测速率与评分口径无关：两种模式都记录 EMA，供分数表的 rate 列展示。
-            let old_rate = load_f64(&self.throughput_rate_mibs);
-            let last = self.throughput_updated_secs.load(Ordering::Relaxed);
-            let new_rate =
-                blend_rate_mibs(old_rate, last, now, self.quic_stale_secs(), mib_per_sec);
-            store_f64(&self.throughput_rate_mibs, new_rate);
-            self.throughput_updated_secs.store(now, Ordering::Relaxed);
-
-            if relative_mode {
-                // 相对模式：只记录实测速率，不直接写 tcp_score。
-                // tcp_score 由 run_relative_score_task 统一做组内归一化后写入。
-                debug!(
-                    id = %self.id,
-                    alias = %self.alias_label(),
-                    alive = alive,
-                    active = active,
-                    delta_mib = %delta_mib,
-                    speed_mbps = speed_mbps,
-                    rate_mbps = new_rate * MIB_TO_MBPS,
-                    "upstream per-active-conn rate (relative mode)"
-                );
-            } else if let Some(raw) =
-                calc_throughput_score(weighted_bytes, Duration::from_secs(delta_secs))
-            {
-                let old = self.tcp_score.load(Ordering::Relaxed);
-                // 50/50，历史与新数据同等权重
-                let blended = (old * 5 + raw * 5) / 10;
-
-                self.tcp_score.store(blended, Ordering::Relaxed);
-                self.tcp_score_initialized.store(true, Ordering::Relaxed);
-                debug!(
-                    id = %self.id,
-                    alias = %self.alias_label(),
-                    alive = alive,
-                    active = active,
-                    delta_mib = %delta_mib,
-                    speed_mbps = speed_mbps,
-                    rate_mbps = new_rate * MIB_TO_MBPS,
-                    score = blended,
-                    "upstream per-active-conn score"
-                );
-            }
+            self.sample_window(relative_mode);
         }
     }
 
@@ -461,7 +534,23 @@ impl Upstream {
 
     /// 使用指定时间计算综合分数
     fn score_at(&self, now: u64) -> u32 {
-        let tcp = self.tcp_score.load(Ordering::Relaxed);
+        // 黑洞衰减：有请求发出去、却持续收不到任何字节。这类链路的本地 SOCKS5
+        // 握手照样成功（所以 penalize 不会触发），分数会一直停在旧值上继续吃流量。
+        // 判据只认"发了没回"，不认"没样本"——后者在轻度使用下同样成立（采样门限是
+        // 每 2 秒窗口合计 16 KiB），用它衰减会把健康但空闲的链路饿死。
+        let tcp = {
+            let raw = self.tcp_score.load(Ordering::Relaxed);
+            let since = self.no_reply_since_secs.load(Ordering::Relaxed);
+            if since == 0 {
+                raw
+            } else {
+                decay_score(
+                    raw,
+                    now.saturating_sub(since),
+                    self.quic_stale_secs.load(Ordering::Relaxed),
+                )
+            }
+        };
         let quic = self.quic_score_effective_at(now);
 
         let tcp_valid = self.tcp_score_initialized.load(Ordering::Relaxed);
@@ -2318,6 +2407,215 @@ mod tests {
     }
 
     #[test]
+    fn decay_score_never_raises() {
+        assert_eq!(decay_score(800, 0, 180), 800);
+        assert_eq!(decay_score(800, 90, 180), 400);
+        assert_eq!(decay_score(800, 180, 180), MINIMAL_SCORE);
+        assert_eq!(decay_score(800, 9999, 180), MINIMAL_SCORE);
+        // 已低于底分：既不抬高，也不继续往低压
+        assert_eq!(decay_score(5, 90, 180), 5);
+    }
+
+    fn acked_of(fd: std::os::fd::RawFd) -> u64 {
+        get_tcp_info_ext_raw(fd)
+            .map(|i| i.tcpi_bytes_acked)
+            .unwrap_or(0)
+    }
+
+    /// 有界等待：发送端的 `tcpi_bytes_acked` 真正超过 `baseline`。
+    ///
+    /// 两个都容易写错：对端 read() 成功只说明内核收到了数据，不代表发送端已经
+    /// 处理完 ACK；也不能只判 `> 0` —— 连接上先发过任何字节（生产里是 SOCKS5
+    /// 握手）之后它就是非零，"只判非零"会在本次请求被确认之前就返回。
+    fn wait_acked_above(fd: std::os::fd::RawFd, baseline: u64) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if acked_of(fd) > baseline {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "发送端 2s 内未观察到超过基线({baseline})的已 ACK 字节"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// 端到端检测器测试：登记连接 → 发出请求并等到它真的被 ACK → 没有任何下行
+    /// 数据 → 跑一轮采样窗口必须置位黑洞标记；随后收到下行数据，下一轮必须清除。
+    ///
+    /// 握手字节刻意放在 `track()` **之前**（生产里 SOCKS5 握手也发生在 track 之前）：
+    /// 若放在之后，基线早于握手，握手字节就会被算成本窗口的"发出"，于是即使请求
+    /// 从未被确认也会置位，用例就失去了判别力。
+    #[test]
+    fn sample_window_detects_requests_without_replies() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::AsRawFd;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+
+        let up = make_upstream("bh-window");
+
+        // 1) 先走"握手"（track 之前）：发 3 字节、对端读走、等发送端确认它们。
+        let pre = acked_of(client.as_raw_fd());
+        let handshake = b"\x05\x01\x00";
+        client.write_all(handshake).unwrap();
+        let mut hs = [0u8; 3];
+        server.read_exact(&mut hs).unwrap();
+        assert_eq!(&hs, handshake);
+        // 等这 3 字节全部被确认，基线才真的把握手算进去
+        wait_acked_above(client.as_raw_fd(), pre);
+
+        // 2) 握手之后才登记：采样基线里包含握手字节，之后的增量只能来自请求
+        // 本用例不模拟握手：请求前的计数就是基线（与 track 时读到的一致）。
+        let baseline = acked_of(client.as_raw_fd());
+        let _token = up.track(client.as_raw_fd());
+        assert!(baseline > pre, "基线应包含握手字节");
+
+        // 3) 发一个真正的请求，然后等它被 ACK
+        let request = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        client.write_all(request).unwrap();
+        let mut got = [0u8; 64];
+        assert!(server.read(&mut got).unwrap() > 0);
+        wait_acked_above(client.as_raw_fd(), baseline);
+
+        assert_eq!(
+            up.no_reply_since_secs.load(Ordering::Relaxed),
+            0,
+            "采样前不应无条件置位"
+        );
+        up.sample_window(false);
+        assert_ne!(
+            up.no_reply_since_secs.load(Ordering::Relaxed),
+            0,
+            "有请求发出、却没有任何下行数据时，应置位黑洞标记"
+        );
+
+        // 回一个**很小的**响应（模拟 rclone/HTTP 断点续传每个 chunk 的 308，
+        // 只有几百字节、够不到 ACTIVE_CONN_MIN_BYTES）：只要能观测到下行字节，
+        // 标记就必须清除 —— 否则正常的大文件上传会被当成黑洞。
+        let payload = b"HTTP/1.1 308 Resume Incomplete\r\nRange: bytes=0-8388607\r\n\r\n";
+        server.write_all(payload).unwrap();
+        let mut resp = vec![0u8; payload.len()];
+        client.read_exact(&mut resp).unwrap();
+
+        up.sample_window(false);
+        assert_eq!(
+            up.no_reply_since_secs.load(Ordering::Relaxed),
+            0,
+            "收到哪怕几百字节的下行（如上传时的 308）也应清除黑洞标记"
+        );
+    }
+
+    /// 窗口内只要有一条连接采样失败或尚无基线，也只该跳过那一条，不能放弃整个
+    /// 窗口：否则一条异常 fd 就能让所有连接的标记与评分都不更新（而且前面几条
+    /// 的计数已经被 swap 推进，增量永久丢失）。
+    #[test]
+    fn sample_window_skips_unsampleable_connection_without_aborting() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::AsRawFd;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+
+        let up = make_upstream("mixed-window");
+
+        // 排在前面的一条无效 fd（采样必然失败）
+        let alive = Arc::new(());
+        up.lock_registry().push((
+            Arc::downgrade(&alive),
+            Arc::new(FdSample {
+                fd: -1,
+                last_recv: AtomicU64::new(UNINIT_BYTES),
+                last_acked: AtomicU64::new(UNINIT_BYTES),
+            }),
+        ));
+
+        let _token = up.track(client.as_raw_fd());
+        let baseline = acked_of(client.as_raw_fd());
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        let mut got = [0u8; 64];
+        assert!(server.read(&mut got).unwrap() > 0);
+        wait_acked_above(client.as_raw_fd(), baseline);
+
+        up.sample_window(false);
+        assert_ne!(
+            up.no_reply_since_secs.load(Ordering::Relaxed),
+            0,
+            "无效连接只该被跳过，后面的连接仍要更新标记"
+        );
+    }
+
+    /// `track()` 必须当场建立采样基线：否则连接在第一次采样（≤2s）之前发完的
+    /// 短请求永远不会有"发出过字节"的记录，黑洞检测对最常见的请求形态失效。
+    #[tokio::test]
+    async fn track_establishes_sampling_baseline_immediately() {
+        use std::os::fd::AsRawFd;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (_server, _) = listener.accept().await.unwrap();
+
+        let up = make_upstream("baseline");
+        let _token = up.track(client.as_raw_fd());
+
+        let sample = {
+            let reg = up.lock_registry();
+            Arc::clone(&reg[0].1)
+        };
+        assert_ne!(
+            sample.last_recv.load(Ordering::Relaxed),
+            UNINIT_BYTES,
+            "track 时就应建立下行基线"
+        );
+        assert_ne!(
+            sample.last_acked.load(Ordering::Relaxed),
+            UNINIT_BYTES,
+            "track 时就应建立上行基线"
+        );
+    }
+
+    /// 有请求发出去却一直没有字节回来 → TCP 分随时间衰减；一旦有数据回来立即恢复。
+    /// 没有这个证据时分数不动（链路只是空闲，不是坏了）。
+    #[test]
+    fn blackholed_link_decays_then_recovers() {
+        let up = make_upstream("bh");
+        set_tcp_score(&up, 900);
+        let now = now_secs();
+
+        assert_eq!(up.score_at(now), 900);
+
+        // 刚发出请求、还没有任何回包：还没到衰减时间
+        up.no_reply_since_secs.store(now, Ordering::Relaxed);
+        assert_eq!(up.score_at(now), 900);
+
+        let half = now + up.quic_stale_secs() / 2;
+        let decayed = up.score_at(half);
+        assert!(
+            decayed < 900 && decayed > MINIMAL_SCORE,
+            "half-stale score {decayed}"
+        );
+
+        let stale = now + up.quic_stale_secs();
+        assert_eq!(up.score_at(stale), MINIMAL_SCORE);
+
+        // 有数据回来 → 标记清掉 → 分数立刻回到原值
+        up.no_reply_since_secs.store(0, Ordering::Relaxed);
+        assert_eq!(up.score_at(now), 900);
+    }
+
+    #[test]
     fn penalize_sets_all_to_default() {
         let up = make_upstream("e");
         up.penalize();
@@ -3639,9 +3937,10 @@ mod tests {
         // 不能被当成"未初始化"而把后续突发永久跳过。
         let sample = FdSample {
             fd: -1,
-            last_recv: AtomicU64::new(UNINIT_RECV),
+            last_recv: AtomicU64::new(UNINIT_BYTES),
+            last_acked: AtomicU64::new(UNINIT_BYTES),
         };
-        assert_eq!(sample.last_recv.swap(0, Ordering::Relaxed), UNINIT_RECV);
+        assert_eq!(sample.last_recv.swap(0, Ordering::Relaxed), UNINIT_BYTES);
         assert_eq!(sample.last_recv.swap(2 * 1024 * 1024, Ordering::Relaxed), 0);
     }
 
