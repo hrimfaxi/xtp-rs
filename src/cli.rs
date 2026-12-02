@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -825,6 +826,35 @@ fn effective_alias(alias: Option<&str>) -> Option<String> {
     (!collapsed.is_empty()).then_some(collapsed)
 }
 
+/// 检查一组 CIDR key 里有没有"掩码后相同"的重复项。
+///
+/// `client_routes` 等表的 key 是 operator 手写的 CIDR：`10.0.0.0/8` 与
+/// `10.1.2.3/8` 是同一个网段，`192.168.1.10` 与 `192.168.1.10/32` 也是。
+/// 路由表按前缀长度排序后相同前缀长度的命中顺序取决于 HashMap 的随机迭代
+/// 顺序，所以同一份配置可能这次走 A 分组、下次重启走 B 分组。必须在启动时
+/// 拒绝，而不是让它悄悄变成随机路由。
+fn check_duplicate_cidr_keys<'a>(
+    keys: impl Iterator<Item = &'a String>,
+    section: &str,
+) -> Result<()> {
+    let mut seen: HashMap<IpNet, &'a str> = HashMap::new();
+    for key in keys {
+        let net = parse_ip_or_cidr(key)
+            .with_context(|| format!("invalid IP/CIDR '{}' in {}", key, section))?
+            .trunc();
+        if let Some(prev) = seen.insert(net, key.as_str()) {
+            bail!(
+                "duplicate network in {}: '{}' and '{}' are the same prefix after masking; \
+                 which one wins would depend on map iteration order, keep only one",
+                section,
+                prev,
+                key
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Config {
     pub fn build_upstream_set(&self) -> anyhow::Result<UpstreamSet> {
         if self.upstream.is_empty() {
@@ -944,11 +974,18 @@ impl Config {
                 }
             }
 
+            check_duplicate_cidr_keys(self.client_routes.keys(), "client_routes")?;
+            check_duplicate_cidr_keys(self.client_domain_routes.keys(), "client_domain_routes")?;
+            check_duplicate_cidr_keys(self.client_dst_ip_routes.keys(), "client_dst_ip_routes")?;
+            for (client, dst_map) in &self.client_dst_ip_routes {
+                check_duplicate_cidr_keys(
+                    dst_map.keys(),
+                    &format!("client_dst_ip_routes['{}']", client),
+                )?;
+            }
+
             // 校验 client_routes 引用的分组存在且非空
             for (ip_str, group) in &self.client_routes {
-                if parse_ip_or_cidr(ip_str).is_err() {
-                    bail!("invalid IP/CIDR in client_routes: '{}'", ip_str);
-                }
                 let count = group_count.get(group.as_str()).copied().unwrap_or(0);
                 if count == 0 {
                     bail!(
@@ -961,9 +998,6 @@ impl Config {
 
             // 校验 client_domain_routes 引用的分组存在且非空
             for (ip_str, domain_map) in &self.client_domain_routes {
-                if parse_ip_or_cidr(ip_str).is_err() {
-                    bail!("invalid IP/CIDR in client_domain_routes: '{}'", ip_str);
-                }
                 for (domain, group) in domain_map {
                     let count = group_count.get(group.as_str()).copied().unwrap_or(0);
                     if count == 0 {
@@ -977,19 +1011,10 @@ impl Config {
                 }
             }
 
-            // 校验 client_dst_ip_routes 的 IP/CIDR 及引用分组存在且非空
+            // 校验 client_dst_ip_routes 引用的分组存在且非空（IP/CIDR 合法性
+            // 与重复性已由上面的 check_duplicate_cidr_keys 校验）
             for (ip_str, dst_map) in &self.client_dst_ip_routes {
-                if parse_ip_or_cidr(ip_str).is_err() {
-                    bail!("invalid IP/CIDR in client_dst_ip_routes: '{}'", ip_str);
-                }
                 for (dst_str, group) in dst_map {
-                    if parse_ip_or_cidr(dst_str).is_err() {
-                        bail!(
-                            "invalid IP/CIDR '{}' in client_dst_ip_routes for client '{}'",
-                            dst_str,
-                            ip_str
-                        );
-                    }
                     let count = group_count.get(group.as_str()).copied().unwrap_or(0);
                     if count == 0 {
                         bail!(
@@ -1329,6 +1354,62 @@ addr = "127.0.0.1:1080"
         cfg.upstream_group_strategy
             .insert("ghost".to_string(), UpstreamStrategy::Rr);
         assert!(cfg.validate().is_ok());
+    }
+
+    /// `10.0.0.0/8` 与 `10.1.2.3/8` 掩码后是同一个网段：命中哪个分组取决于
+    /// HashMap 的随机迭代顺序，重启一次可能换一个，必须启动时报错。
+    #[test]
+    fn duplicate_masked_client_route_is_rejected() {
+        let mut cfg = minimal_config();
+        cfg.client_routes
+            .insert("10.0.0.0/8".into(), "default".into());
+        cfg.client_routes
+            .insert("10.1.2.3/8".into(), "default".into());
+
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("duplicate network in client_routes"), "{err}");
+    }
+
+    /// 裸 IP 与显式 /32 也是同一个网段。
+    #[test]
+    fn plain_ip_and_slash32_are_duplicates() {
+        let mut cfg = minimal_config();
+        cfg.client_routes
+            .insert("192.168.1.10".into(), "default".into());
+        cfg.client_routes
+            .insert("192.168.1.10/32".into(), "default".into());
+
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("duplicate network in client_routes"), "{err}");
+    }
+
+    /// 前缀长度不同不算重复：更长的前缀稳定胜出，顺序无关。
+    #[test]
+    fn nested_but_distinct_client_routes_are_accepted() {
+        let mut cfg = minimal_config();
+        cfg.client_routes
+            .insert("10.0.0.0/8".into(), "default".into());
+        cfg.client_routes
+            .insert("10.1.2.0/24".into(), "default".into());
+
+        assert!(cfg.validate().is_ok());
+    }
+
+    /// 目的 IP 路由表的内层 key 同样不能重复。
+    #[test]
+    fn duplicate_client_dst_ip_route_key_is_rejected() {
+        let mut cfg = minimal_config();
+        let mut dst = HashMap::new();
+        dst.insert("1.2.3.0/24".to_string(), "default".to_string());
+        dst.insert("1.2.3.4/24".to_string(), "default".to_string());
+        cfg.client_dst_ip_routes
+            .insert("192.168.1.0/24".into(), dst);
+
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("duplicate network in client_dst_ip_routes['192.168.1.0/24']"),
+            "{err}"
+        );
     }
 
     #[test]
