@@ -618,9 +618,11 @@ pub struct Config {
     #[serde(default = "default_route_cache_max")]
     /// 路由结果缓存最大条目数。
     ///
-    /// direct cache 和 upstream cache 各自独立上限，是硬上限：到达上限且清掉
-    /// 过期条目后仍满，就停止写入新条目（命中率下降，但内存不会继续增长）。
-    /// `0` 表示不缓存。默认 4096。
+    /// direct cache 和 upstream cache 各自独立计数。到达上限且清掉过期条目后
+    /// 仍满，就停止写入新条目（命中率下降，但内存不会继续增长）。
+    ///
+    /// 并发插入时可能短暂超出若干条（判定与写入不是同一个原子操作），超出后
+    /// 保持到过期，只是不再增长。`0` 表示不缓存。默认 4096。
     pub route_cache_max: usize,
 }
 

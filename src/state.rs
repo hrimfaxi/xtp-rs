@@ -265,6 +265,9 @@ fn normalize_domain(domain: Option<&str>) -> Option<String> {
     domain.map(canonical_domain)
 }
 
+/// 缓存满时的全表清理最小间隔（毫秒）。
+const CACHE_PRUNE_MIN_INTERVAL_MS: u64 = 1000;
+
 /// Key = 目标 IP。
 ///
 /// 只缓存完全由 IP 决定的结果（force_socks5_ips / force_direct_ips /
@@ -305,6 +308,10 @@ pub struct AppState {
     direct_cache: DirectCache,
     route_cache_ttl: Duration,
     upstream_cache: UpstreamCache,
+    /// 上次"满则全表清理"的时刻（进程内单调毫秒）；0 = 还没清过。
+    /// 两个缓存各自一个时间戳：共用会让先到者长期抢走清理资格，另一个得不到清理。
+    last_direct_prune_ms: portable_atomic::AtomicU64,
+    last_upstream_prune_ms: portable_atomic::AtomicU64,
     /// 测试用可控时钟：(基准 Instant, 毫秒偏移)。`None` 时用 `Instant::now()`。
     /// 缓存 TTL 的比较全部走 `cache_now()`，这样"命中是否续期"这类时序断言不必
     /// 依赖墙钟，生产侧又保留 Instant 的单调性与亚秒精度。
@@ -593,15 +600,41 @@ impl AppState {
         result
     }
 
+    /// 这个缓存满了，现在要不要做一次全表清理（每个缓存最多每秒一次）。
+    ///
+    /// 清理是 O(条数) 且逐个分片拿写锁；满载时每个新 key 都扫一遍，等于把"上限
+    /// 保护"变成新的热点，因此按时间节流。
+    ///
+    /// 用 CAS 而不是 load→判断→store：节流窗口一到，并发到达的多个任务会读到
+    /// 同一个旧时间戳、都认为自己该清，各跑一遍全表清理 —— 恰恰在最需要节流的
+    /// 时刻失效。
+    fn cache_prune_due(slot: &portable_atomic::AtomicU64, now_ms: u64) -> bool {
+        // 0 是"还没清过"的哨兵
+        let now = now_ms.max(1);
+        let last = slot.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < CACHE_PRUNE_MIN_INTERVAL_MS {
+            return false;
+        }
+        slot.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    /// 写入直连缓存；满了就不写（`route_cache_max` 是目标上限）。
+    ///
+    /// `len()` 判定与 `insert` 不是同一个原子操作，并发插入时可能短暂超出上限
+    /// 若干条（超出量由并发数决定），且超出后会一直保持到过期——只是不会再继续
+    /// 增长。要做到严格不超需要全局锁或改造缓存结构，代价不成比例。
     fn direct_cache_insert(&self, ip: IpAddr, direct: bool) {
         if self.direct_cache.len() >= self.config.route_cache_max {
+            if !Self::cache_prune_due(&self.last_direct_prune_ms, crate::util::mono_ms()) {
+                return;
+            }
             let ttl = self.route_cache_ttl;
             let now = self.cache_now();
             self.direct_cache
                 .retain(|_, v| now.saturating_duration_since(v.1) < ttl);
-            // 清掉过期条目后仍满就放弃写入：route_cache_max 是硬上限，不是"到达
-            // 就清理一次"的阈值，否则新鲜条目只进不出，map 会随流量无限增长，而
-            // 且此后每次插入都要全表扫描一遍。
+            // 清掉过期条目后仍满就放弃写入：否则新鲜条目只进不出，map 会随流量
+            // 无限增长。
             if self.direct_cache.len() >= self.config.route_cache_max {
                 return;
             }
@@ -640,11 +673,14 @@ impl AppState {
             return;
         }
         if self.upstream_cache.len() >= self.config.route_cache_max {
+            if !Self::cache_prune_due(&self.last_upstream_prune_ms, crate::util::mono_ms()) {
+                return;
+            }
             let ttl = self.route_cache_ttl;
             let now = self.cache_now();
             self.upstream_cache
                 .retain(|_, v| now.saturating_duration_since(v.1) < ttl);
-            // 同 direct_cache：满就放弃写入，route_cache_max 是硬上限。
+            // 同 direct_cache：满就放弃写入。
             if self.upstream_cache.len() >= self.config.route_cache_max {
                 return;
             }
@@ -997,6 +1033,8 @@ impl AppState {
             direct_cache: DashMap::new(),
             route_cache_ttl,
             upstream_cache: DashMap::new(),
+            last_direct_prune_ms: portable_atomic::AtomicU64::new(0),
+            last_upstream_prune_ms: portable_atomic::AtomicU64::new(0),
             #[cfg(test)]
             cache_clock: None,
             #[cfg(feature = "geosite")]
@@ -1313,6 +1351,8 @@ impl AppState {
             direct_cache: DashMap::new(),
             route_cache_ttl,
             upstream_cache: DashMap::new(),
+            last_direct_prune_ms: portable_atomic::AtomicU64::new(0),
+            last_upstream_prune_ms: portable_atomic::AtomicU64::new(0),
             cache_clock: None,
             #[cfg(feature = "geosite")]
             compiled_geosite: None,
@@ -2430,6 +2470,106 @@ addr = "127.0.0.1:1080"
         }
 
         assert_eq!(state.direct_cache.len(), 2);
+    }
+
+    /// 满载时不能每个新 key 都做一次全表清理（O(条数) + 逐分片写锁）。
+    ///
+    /// 判别方式：缓存里留一条**已过期**的条目。若清理真的跑了，它会被清掉；
+    /// 节流生效时它必须原地不动 —— 只看"新 key 有没有写进去"是无法区分两者的，
+    /// 因为清理后仍然满也会拒绝写入。
+    #[test]
+    fn full_cache_prunes_once_per_interval() {
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut state = AppState::for_test_with_cache_clock(
+            r#"
+listen = "127.0.0.1:10810"
+direct_local_ip = true
+route_cache_max = 1
+
+[[upstream]]
+id = "test"
+addr = "127.0.0.1:1080"
+"#,
+            Arc::clone(&clock),
+        );
+        state.route_cache_ttl = Duration::from_secs(5);
+
+        let stale: IpAddr = IpAddr::from([10, 0, 0, 1]);
+        state.should_direct(stale, None);
+        assert_eq!(state.direct_cache.len(), 1);
+
+        // 让这条条目过期，并假装清理刚刚发生过（仍在节流窗口内）
+        clock.store(60_000, Ordering::Relaxed);
+        state
+            .last_direct_prune_ms
+            .store(crate::util::mono_ms().max(1), Ordering::Relaxed);
+
+        state.should_direct(IpAddr::from([10, 0, 0, 2]), None);
+        assert!(
+            state.direct_cache.contains_key(&stale),
+            "节流窗口内不得做全表清理：过期条目应原地不动"
+        );
+
+        // 清理到期（0 = 还没清过）：过期条目被清走，新 key 才有位置
+        state.last_direct_prune_ms.store(0, Ordering::Relaxed);
+        state.should_direct(IpAddr::from([10, 0, 0, 3]), None);
+        assert!(
+            !state.direct_cache.contains_key(&stale),
+            "到期后应清掉过期条目"
+        );
+        assert!(
+            state
+                .direct_cache
+                .contains_key(&IpAddr::from([10, 0, 0, 3]))
+        );
+        assert_eq!(state.direct_cache.len(), 1);
+    }
+
+    /// 节流窗口内并发到达时，只能有一个清理者：load→判断→store 会让多个线程
+    /// 同时认为自己该清，各跑一遍全表 retain（最需要节流的时刻失效）。
+    ///
+    /// 这是概率性检测（每轮命中的窗口极窄，只可能漏判、不会误判），因此跑多轮：
+    /// 正确的 CAS 实现每轮恒为 1 个赢家。
+    #[test]
+    fn concurrent_prune_requests_only_one_wins() {
+        use std::sync::Barrier;
+
+        const ROUNDS: usize = 500;
+        const THREADS: usize = 8;
+        // 固定时间戳：若用真实时钟，CI 在屏障放行后把某个线程暂停 >1s 会让它
+        // 合法进入下一个窗口，出现两个"赢家"，把确定性测试变成偶发失败。
+        const PRUNE_NOW: u64 = 1_000;
+
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut bad_rounds = 0;
+
+        for _ in 0..ROUNDS {
+            let slot = portable_atomic::AtomicU64::new(0);
+            let wins = std::sync::atomic::AtomicUsize::new(0);
+
+            std::thread::scope(|scope| {
+                for _ in 0..THREADS {
+                    let barrier = Arc::clone(&barrier);
+                    let slot = &slot;
+                    let wins = &wins;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        if AppState::cache_prune_due(slot, PRUNE_NOW) {
+                            wins.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+
+            if wins.load(Ordering::Relaxed) != 1 {
+                bad_rounds += 1;
+            }
+        }
+
+        assert_eq!(
+            bad_rounds, 0,
+            "{ROUNDS} 轮中有 {bad_rounds} 轮出现多个清理者"
+        );
     }
 
     /// route_cache_max = 0 表示不缓存，而不是"每次全表清理后照旧写入"。
