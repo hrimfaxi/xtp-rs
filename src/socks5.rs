@@ -475,6 +475,7 @@ pub async fn socks5_udp_associate_for_client(
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::time::Duration;
 
     /// 假 SOCKS5 服务端：完成握手后按 `reply` 原样回包，然后关闭。
     async fn spawn_reply_server(reply: &'static [u8]) -> std::net::SocketAddr {
@@ -516,6 +517,180 @@ mod tests {
         socks5_connect(target, addr, 0, None, false)
             .await
             .expect_err("畸形或拒绝回复都应返回错误")
+    }
+
+    /// 用户名/密码分支（`0x02`）：此前所有假服务端都回 `0x00`，这条路径零覆盖。
+    ///
+    /// 服务端把收到的帧逐字节比对（方法列表、VER/ULEN、用户名、PLEN、密码），
+    /// 任一不符就回认证失败 —— 把"ULEN/PLEN 写反""漏写长度"这类线上格式 bug
+    /// 都变成测试失败，而不是静默上线。
+    #[tokio::test]
+    async fn username_password_auth_succeeds_with_correct_frame() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = [0u8; 2];
+            if sock.read_exact(&mut head).await.is_err() {
+                return;
+            }
+            let mut methods = vec![0u8; head[1] as usize];
+            if sock.read_exact(&mut methods).await.is_err() {
+                return;
+            }
+            let methods_ok = head[0] == 0x05 && methods == [0x00, 0x02];
+            let _ = sock.write_all(&[0x05, 0x02]).await;
+
+            let mut ver = [0u8; 2];
+            if sock.read_exact(&mut ver).await.is_err() {
+                return;
+            }
+            let mut user = vec![0u8; ver[1] as usize];
+            if sock.read_exact(&mut user).await.is_err() {
+                return;
+            }
+            let mut plen = [0u8; 1];
+            if sock.read_exact(&mut plen).await.is_err() {
+                return;
+            }
+            let mut pass = vec![0u8; plen[0] as usize];
+            if sock.read_exact(&mut pass).await.is_err() {
+                return;
+            }
+
+            let ok = methods_ok && ver[0] == 0x01 && user == b"alice" && pass == b"s3cr3t";
+            let _ = sock.write_all(&[0x01, if ok { 0x00 } else { 0x01 }]).await;
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        socks5_auth(&mut stream, Some(("alice", "s3cr3t")))
+            .await
+            .expect("凭据与线上格式都正确时应通过");
+    }
+
+    /// 配了凭据但服务端选 no-auth：必须报错，不能悄悄降级成无认证。
+    #[tokio::test]
+    async fn server_choosing_no_auth_is_rejected_when_credentials_required() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = [0u8; 2];
+            if sock.read_exact(&mut head).await.is_err() {
+                return;
+            }
+            let mut methods = vec![0u8; head[1] as usize];
+            let _ = sock.read_exact(&mut methods).await;
+            let _ = sock.write_all(&[0x05, 0x00]).await;
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let err = socks5_auth(&mut stream, Some(("alice", "s3cr3t")))
+            .await
+            .expect_err("服务端选 no-auth 时必须拒绝");
+        assert!(format!("{err:#}").contains("chose no-auth"), "{err:#}");
+    }
+
+    /// 服务端回认证失败（`[0x01, 0x01]`）要报错，不能当成成功继续走。
+    #[tokio::test]
+    async fn username_password_rejection_is_an_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = [0u8; 2];
+            if sock.read_exact(&mut head).await.is_err() {
+                return;
+            }
+            let mut methods = vec![0u8; head[1] as usize];
+            let _ = sock.read_exact(&mut methods).await;
+            let _ = sock.write_all(&[0x05, 0x02]).await;
+            let mut ver = [0u8; 2];
+            if sock.read_exact(&mut ver).await.is_err() {
+                return;
+            }
+            let mut user = vec![0u8; ver[1] as usize];
+            let _ = sock.read_exact(&mut user).await;
+            let mut plen = [0u8; 1];
+            if sock.read_exact(&mut plen).await.is_err() {
+                return;
+            }
+            let mut pass = vec![0u8; plen[0] as usize];
+            let _ = sock.read_exact(&mut pass).await;
+            let _ = sock.write_all(&[0x01, 0x01]).await;
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let err = socks5_auth(&mut stream, Some(("alice", "wrong")))
+            .await
+            .expect_err("服务端拒绝认证时应返回错误");
+        assert!(
+            format!("{err:#}").contains("authentication failed"),
+            "{err:#}"
+        );
+    }
+
+    /// 凭据长度非法时不发任何字节就报错（空用户名/密码、超过 255）。
+    ///
+    /// 两处都要硬：调用本身套超时（实现若"先发 greeting 再等回复"，挂在
+    /// `socks5_auth().await` 上会表现为超时失败而不是测试进程挂死）；并用
+    /// 客户端半关闭后的 EOF 统计服务端收到的字节数，而不是"等 200ms 没读到"。
+    #[tokio::test]
+    async fn invalid_credential_length_is_rejected_before_io() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        let too_long = "u".repeat(256);
+
+        for creds in [
+            ("", "p"),
+            ("u", ""),
+            (too_long.as_str(), "p"),
+            ("u", too_long.as_str()),
+        ] {
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                socks5_auth(&mut stream, Some(creds)),
+            )
+            .await;
+            let err = match result {
+                Ok(Err(e)) => format!("{e:#}"),
+                Ok(Ok(())) => panic!("非法长度应报错: {creds:?}"),
+                Err(_) => panic!("非法长度应在任何 I/O 之前立刻报错，实际超时: {creds:?}"),
+            };
+            assert!(
+                err.contains("invalid SOCKS5 username/password length"),
+                "错误信息应点明长度问题: {err}"
+            );
+        }
+
+        // 关写半边：服务端读到 EOF，统计此前收到的字节数
+        stream.shutdown().await.unwrap();
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), accepted.read_to_end(&mut buf))
+            .await
+            .expect("服务端应因 EOF 结束读取")
+            .expect("读取失败");
+        assert!(buf.is_empty(), "长度非法时不应发出任何字节，实际 {:?}", buf);
     }
 
     #[tokio::test]

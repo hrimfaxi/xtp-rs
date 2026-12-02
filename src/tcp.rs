@@ -1378,7 +1378,7 @@ addr = "{addr2}"
         task: tokio::task::JoinHandle<Result<RelayEnd>>,
     }
 
-    async fn spawn_relay(grace: Option<Duration>) -> RelayFixture {
+    async fn spawn_relay(grace: Option<Duration>, splice: bool) -> RelayFixture {
         let front_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let back_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let front = front_listener.local_addr().unwrap();
@@ -1387,10 +1387,51 @@ addr = "{addr2}"
         let task = tokio::spawn(async move {
             let (mut client, _) = front_listener.accept().await?;
             let (mut upstream, _) = back_listener.accept().await?;
-            relay_tcp_streams(&mut client, &mut upstream, false, grace).await
+            relay_tcp_streams(&mut client, &mut upstream, splice, grace).await
         });
 
         RelayFixture { front, back, task }
+    }
+
+    /// splice 零拷贝路径：双向都要能把字节搬完，并在双方关闭后以 Finished 结束。
+    /// 这条路径此前没有任何测试覆盖（生产里由 `splice = true` 触发）。
+    #[tokio::test]
+    async fn splice_path_relays_both_directions() {
+        let fixture = spawn_relay(None, true).await;
+
+        // 整段交互都套在超时里：只包住最后的 join 不够——转发回归时字节不流动，
+        // 会先卡在 read_exact 上，测试进程就永远挂在那里而不是失败。
+        let exchange = async {
+            let mut client = TcpStream::connect(fixture.front).await.unwrap();
+            let mut peer = TcpStream::connect(fixture.back).await.unwrap();
+
+            client.write_all(REQUEST).await.unwrap();
+            let mut got = vec![0u8; REQUEST.len()];
+            peer.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, REQUEST, "splice 应把请求搬到上游");
+
+            peer.write_all(RESPONSE).await.unwrap();
+            let mut back = vec![0u8; RESPONSE.len()];
+            client.read_exact(&mut back).await.unwrap();
+            assert_eq!(back, RESPONSE, "splice 应把响应搬回下游");
+
+            client.shutdown().await.unwrap();
+            peer.shutdown().await.unwrap();
+
+            fixture.task.await.expect("splice relay 任务 panic")
+        };
+
+        let ended = tokio::time::timeout(Duration::from_secs(10), exchange)
+            .await
+            .expect("splice relay 交互超时：字节没有流动");
+
+        match ended {
+            Ok(RelayEnd::Finished { sent, recv }) => {
+                assert!(sent >= REQUEST.len() as u64, "sent={sent}");
+                assert!(recv >= RESPONSE.len() as u64, "recv={recv}");
+            }
+            other => panic!("期望 Finished，实际 {other:?}"),
+        }
     }
 
     /// 上游读一个请求、只关写半边、读半边保持打开且此后完全静默：`copy_bidirectional`
@@ -1403,7 +1444,7 @@ addr = "{addr2}"
         const GRACE_SECS: u64 = 1;
 
         let before = tcp_relay_half_close_timeouts();
-        let fixture = spawn_relay(Some(Duration::from_secs(GRACE_SECS))).await;
+        let fixture = spawn_relay(Some(Duration::from_secs(GRACE_SECS)), false).await;
 
         let mut client = TcpStream::connect(fixture.front).await.unwrap();
         let mut peer = TcpStream::connect(fixture.back).await.unwrap();
@@ -1460,7 +1501,7 @@ addr = "{addr2}"
     /// 结束它的东西，15s 的外层超时会先失败。
     #[tokio::test]
     async fn a_normal_both_sided_close_ends_with_fin() {
-        let fixture = spawn_relay(Some(Duration::from_secs(30))).await;
+        let fixture = spawn_relay(Some(Duration::from_secs(30)), false).await;
 
         let mut client = TcpStream::connect(fixture.front).await.unwrap();
         let mut peer = TcpStream::connect(fixture.back).await.unwrap();
