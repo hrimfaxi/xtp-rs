@@ -55,19 +55,24 @@ set +f
 
 # 自动收集当前系统上所有非回环、非链路本地的 IPv4 地址，并将其加入
 # local_ip，避免发往路由器本机服务的流量再次进入透明代理路径。
-LOCAL_IPV4_ENTRIES="$(
+#
+# 可能一个都没有：开机时 LAN 地址还没拿到（DHCP/PPPoE 仍在协商）、或 LAN 只有
+# IPv6。此时必须省掉整个 elements 属性，空块会让整张表加载失败（nft 语法错），
+# 表现为"服务在跑但一条规则都没有"。
+LOCAL_IPV4_LIST="$(
   ip_cmd -4 -o addr show 2>/dev/null \
     | awk '
         {
           split($4, a, "/");
           ip = a[1];
           if (ip !~ /^127\./ && ip !~ /^169\.254\./) {
-            print "      " ip ","
+            print ip
           }
         }
       ' \
     | sort -u
 )"
+LOCAL_IPV4_SET_ELEMENTS="$(nft_set_elements "$LOCAL_IPV4_LIST")"
 
 # -------------------------------------------------------------------------
 # 额外保留 IP（追加进 reserved_ip 集合，强制直连）
@@ -343,8 +348,8 @@ else
   fi
 fi
 
-TCP_PORT_SET_ELEMENTS="$(port_set_elements_nft "$XTP_TCP_PORT_LIST")"
-UDP_PORT_SET_ELEMENTS="$(port_set_elements_nft "$XTP_UDP_PORT_LIST")"
+TCP_PORT_SET_ELEMENTS="$(nft_set_elements "$XTP_TCP_PORT_LIST")"
+UDP_PORT_SET_ELEMENTS="$(nft_set_elements "$XTP_UDP_PORT_LIST")"
 
 # ban_foreign_quic 把境外 QUIC 挡下后，客户端会改试 TCP/443 —— 若 TCP 443
 # 不在代理端口内，回落的那条连接是直连出去的，等于"拦了 QUIC 又没接管 TCP"
@@ -547,9 +552,7 @@ RULES_NFT="$(cat <<NFTABLES
 table inet ${XTP_TABLE_NAME} {
   set local_ip {
     type ipv4_addr;
-    elements = {
-${LOCAL_IPV4_ENTRIES}
-    }
+${LOCAL_IPV4_SET_ELEMENTS}
   }
 
   set reserved_ip {

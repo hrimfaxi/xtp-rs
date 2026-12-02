@@ -123,11 +123,12 @@ is_ports_none() {
   return 1
 }
 
-# 生成 nft set 的 elements 块（4 空格缩进，元素 6 空格缩进）；端口列表为空
-# 时输出空串，由调用方省掉整个 elements 属性——nft 不接受空的 elements 块
-# （elements = { } 直接加载失败），而"无元素"的集合等价于不代理该协议：
-# 引用它的规则永不命中。
-port_set_elements_nft() {
+# 生成 nft set 的 elements 块（4 空格缩进，元素 6 空格缩进）；列表为空时输出
+# 空串，由调用方省掉整个 elements 属性——nft 不接受空的 elements 块
+# （elements = { } 直接加载失败）。调用方负责保证"空集合"的语义正确：对端口
+# 集合等价于不代理该协议（引用它的规则永不命中），对 local_ip 等价于没有本机
+# 地址需要放行。
+nft_set_elements() {
   [ -n "$1" ] || return 0
   printf '    elements = {\n'
   set_elements_nft "$1"
