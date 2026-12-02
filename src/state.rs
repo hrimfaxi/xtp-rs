@@ -620,6 +620,12 @@ impl AppState {
             let now = self.cache_now();
             self.direct_cache
                 .retain(|_, v| now.saturating_duration_since(v.1) < ttl);
+            // 清掉过期条目后仍满就放弃写入：route_cache_max 是硬上限，不是"到达
+            // 就清理一次"的阈值，否则新鲜条目只进不出，map 会随流量无限增长，而
+            // 且此后每次插入都要全表扫描一遍。
+            if self.direct_cache.len() >= self.config.route_cache_max {
+                return;
+            }
         }
         self.direct_cache.insert(ip, (direct, self.cache_now()));
     }
@@ -659,6 +665,10 @@ impl AppState {
             let now = self.cache_now();
             self.upstream_cache
                 .retain(|_, v| now.saturating_duration_since(v.1) < ttl);
+            // 同 direct_cache：满就放弃写入，route_cache_max 是硬上限。
+            if self.upstream_cache.len() >= self.config.route_cache_max {
+                return;
+            }
         }
         self.upstream_cache.insert(
             (client_ip, target_ip, normalize_domain(domain)),
@@ -2309,6 +2319,75 @@ addr = "127.0.0.1:1080"
         assert_eq!(second, third);
         assert_eq!(state.direct_cache.len(), 1);
         assert!(state.direct_cache.contains_key(&ip));
+    }
+
+    /// route_cache_max 必须是硬上限：新鲜条目不会被清掉，若只"清理一次仍照写"，
+    /// map 会随流量无限增长，插入前的全表扫描也会跟着越来越贵。
+    #[test]
+    fn direct_cache_stops_at_route_cache_max() {
+        let mut state = AppState::for_test(
+            r#"
+listen = "127.0.0.1:10810"
+direct_local_ip = true
+route_cache_max = 2
+
+[[upstream]]
+id = "test"
+addr = "127.0.0.1:1080"
+"#,
+        );
+        state.route_cache_ttl = Duration::from_secs(60);
+
+        for last in 1..=5u8 {
+            state.should_direct(IpAddr::from([10, 0, 0, last]), None);
+        }
+
+        assert_eq!(state.direct_cache.len(), 2);
+    }
+
+    /// route_cache_max = 0 表示不缓存，而不是"每次全表清理后照旧写入"。
+    #[test]
+    fn route_cache_max_zero_disables_caching() {
+        let mut state = AppState::for_test(
+            r#"
+listen = "127.0.0.1:10810"
+direct_local_ip = true
+route_cache_max = 0
+
+[[upstream]]
+id = "test"
+addr = "127.0.0.1:1080"
+"#,
+        );
+        state.route_cache_ttl = Duration::from_secs(60);
+
+        state.should_direct(IpAddr::from([10, 0, 0, 9]), None);
+
+        assert!(state.direct_cache.is_empty());
+    }
+
+    /// 上游缓存同样受 route_cache_max 约束。
+    #[test]
+    fn upstream_cache_stops_at_route_cache_max() {
+        let state = AppState::for_test(
+            r#"
+listen = "127.0.0.1:10810"
+route_cache_max = 2
+
+[[upstream]]
+id = "test"
+addr = "127.0.0.1:1080"
+"#,
+        );
+        let up = state.upstreams.find_by_id("test").unwrap();
+        let client: IpAddr = "192.168.1.2".parse().unwrap();
+
+        for last in 1..=5u8 {
+            let target = IpAddr::from([1, 2, 3, last]);
+            state.cache_upstream(client, target, None, &up);
+        }
+
+        assert_eq!(state.upstream_cache.len(), 2);
     }
 
     #[test]
