@@ -3565,6 +3565,9 @@ mod tests {
     /// - 写数据前必须确认首轮基线已建立，否则首轮可能把 64 KiB 直接当成基线，增量恒为 0；
     /// - 写完后必须在对端读出来，`read_exact` 返回才证明字节已计入 `tcpi_bytes_received`，
     ///   不能依赖 loopback 的投递时机（`write` 只保证进了发送缓冲）。
+    ///
+    /// 环境读不到 `TCP_INFO` 时直接跳过：qemu-user 不支持结构体型 socket 选项，
+    /// cross 的 ARM 测试矩阵全部跑在 qemu 里。
     #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
     async fn rate_is_recorded_in_absolute_mode() {
@@ -3586,6 +3589,14 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
+
+        // qemu-user 把所有 TCP 层 getsockopt 当 int 选项处理：只给内核 4 字节 buffer
+        // 并把 optlen 回写成 4，TCP_INFO 结构体因此拿不到（cross 跑 aarch64/armv7
+        // 测试时必然如此）。真机 syscall 直通不受影响，所以这里跳过而不是失败。
+        if get_tcp_info_ext_raw(client.as_raw_fd()).is_none() {
+            eprintln!("跳过：当前环境读不到 TCP_INFO（qemu-user 只透传 int 型选项）");
+            return;
+        }
 
         let up = Upstream::new("abs", addr, vec!["default".to_string()], 1.0);
         let _token = up.track(client.as_raw_fd());
