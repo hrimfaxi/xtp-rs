@@ -1,7 +1,9 @@
 #!/bin/sh
 # vim: set sw=2 ts=2 et:
 
-set -eu
+# 不用 set -e：清理要尽力走完。任何一条删除失败就中断，会把 nft 表留在系统里
+# 而进程已停 —— 局域网流量被 TPROXY 到无人监听的端口，等于全网断网。
+set -u
 
 # 加载同目录下的公共库
 . "$(dirname "$0")/common.sh"
