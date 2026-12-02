@@ -491,6 +491,30 @@ pub async fn handle_tcp_connection(
     }
 }
 
+/// accept 返回的错误是否属于「队列里那条连接自己失败」，可以立刻重试。
+///
+/// 这类错误每条连接只出现一次（内核把那条连接作废并返回错误），`accept(2)`
+/// 明确要求像 `EAGAIN` 一样重试。其余错误（`EMFILE`/`ENOBUFS`/`EBADF` …）可能是
+/// 持续状态，不退避就会空转一个核并刷爆日志。
+///
+/// tokio 的 `accept()` 内部会自己吸收 `WouldBlock`，所以这里不必考虑它。
+fn accept_retry_immediately(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(
+            libc::ECONNABORTED
+                | libc::ENETDOWN
+                | libc::EPROTO
+                | libc::ENOPROTOOPT
+                | libc::EHOSTDOWN
+                | libc::ENONET
+                | libc::EHOSTUNREACH
+                | libc::EOPNOTSUPP
+                | libc::ENETUNREACH
+        )
+    )
+}
+
 pub async fn run_tcp_port_forward(
     listener: TcpListener,
     remote: SocketAddr,
@@ -517,8 +541,33 @@ pub async fn run_tcp_port_forward(
                 break;
             }
             res = listener.accept() => {
-                let (mut client, peer_addr) = res
-                    .with_context(|| format!("accept on port-forward {}", listen_addr))?;
+                // 一次 accept 错误（典型是客户端在 accept 前 RST 的 ECONNABORTED）不能打死
+                // 这个 listener：端口转发监听一旦退出就不会自己回来，该端口从此永久失效。
+                let (mut client, peer_addr) = match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let immediate = accept_retry_immediately(&e);
+                        // 瞬态错误（RST、上游/路由抖动）是高并发下的常态，降为 debug 免得刷屏；
+                        // 需要退避的资源耗尽与致命错误才是要人看见的。
+                        if immediate {
+                            debug!(
+                                listen_addr = %listen_addr,
+                                remote = %remote,
+                                error = format!("{:#}", e),
+                                "port-forward TCP accept failed, retrying"
+                            );
+                        } else {
+                            warn!(
+                                listen_addr = %listen_addr,
+                                remote = %remote,
+                                error = format!("{:#}", e),
+                                "port-forward TCP accept failed, backing off"
+                            );
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        continue;
+                    }
+                };
                 // 回程方向（上游 -> 客户端）；accept 循环里丢弃错误：为一个
                 // socket 选项拒绝连接（或打断整个循环）比付这段延迟更糟。
                 if state.config.tcp_nodelay {
@@ -662,7 +711,21 @@ pub async fn tcp_accept_loop(
                         });
                     }
                     Err(e) => {
-                        error!(error = format!("{:#}", e), "failed to accept TCP connection");
+                        // 非 WouldBlock 的错误不会清除 socket readiness，立刻重试会马上返回
+                        // 同一个错误：空转一个核并刷爆日志。瞬态错误降为 debug 免得刷屏。
+                        let immediate = accept_retry_immediately(&e);
+                        if immediate {
+                            debug!(
+                                error = format!("{:#}", e),
+                                "failed to accept TCP connection, retrying"
+                            );
+                        } else {
+                            error!(
+                                error = format!("{:#}", e),
+                                "failed to accept TCP connection, backing off"
+                            );
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
                     }
                 }
             }
@@ -673,6 +736,43 @@ pub async fn tcp_accept_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accept_error_is_classified_transient_or_persistent() {
+        let io = |code| std::io::Error::from_raw_os_error(code);
+
+        // 队列里那条连接自己失败：每条连接一次，立刻重试（不能睡）
+        for code in [
+            libc::ECONNABORTED,
+            libc::ENETDOWN,
+            libc::EPROTO,
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::ENONET,
+            libc::EHOSTUNREACH,
+            libc::EOPNOTSUPP,
+            libc::ENETUNREACH,
+        ] {
+            assert!(
+                accept_retry_immediately(&io(code)),
+                "errno {code} should retry immediately"
+            );
+        }
+
+        // 资源耗尽与致命错误：可能是持续状态，必须退避
+        for code in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::EBADF,
+        ] {
+            assert!(
+                !accept_retry_immediately(&io(code)),
+                "errno {code} should back off"
+            );
+        }
+    }
 
     #[test]
     fn decide_direct() {
