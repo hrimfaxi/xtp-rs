@@ -439,13 +439,33 @@ fi
 # 待代理包（fwmark = XTP_FWMARK）因查无路由而被丢弃。
 # -------------------------------------------------------------------------
 add_ip_route "$XTP_TABLE_ID"
-add_ip6_route "$XTP_TABLE_ID"
+# 没有 IPv6 栈的内核（CONFIG_IPV6=n、ipv6.disable=1）上这两步必然失败。
+# 不能因此整体退出：那样会停在 IPv4 已加一半、nft 还没加载的位置，表现为
+# 代理静默不工作。IPv4 侧照常做，IPv6 侧告警后跳过。
+#
+# 失败状态必须传给第 3 步：策略路由没装上却仍然安装 ip6 TPROXY 规则，IPv6 包会被
+# 标记并 tproxy 到 [::1]，又查不到 local 表路由，等于把 IPv6 打死——而日志说的是
+# "已禁用"。
+IPV6_POLICY_ROUTING_OK=1
+add_ip6_route "$XTP_TABLE_ID" || IPV6_POLICY_ROUTING_OK=0
 
 # -------------------------------------------------------------------------
 # 2. 策略路由规则（fwmark → 路由表）
 # -------------------------------------------------------------------------
 add_ip_rule "$XTP_FWMARK" "$XTP_TABLE_ID"
-add_ip6_rule "$XTP_FWMARK" "$XTP_TABLE_ID"
+add_ip6_rule "$XTP_FWMARK" "$XTP_TABLE_ID" || IPV6_POLICY_ROUTING_OK=0
+
+if [ "$IPV6_POLICY_ROUTING_OK" = 0 ]; then
+  echo "xtp-rs: warning: IPv6 policy routing unavailable, IPv6 transparent proxy disabled" >&2
+fi
+
+# 第 3 步里两条 ip6 TPROXY 规则；IPv6 策略路由失败时置空，让 IPv6 走正常转发。
+IP6_TPROXY_TCP_RULE=""
+IP6_TPROXY_UDP_RULE=""
+if [ "$IPV6_POLICY_ROUTING_OK" = 1 ]; then
+  IP6_TPROXY_TCP_RULE="meta l4proto tcp th dport @xtp_tcp_ports meta mark set ${XTP_FWMARK} tproxy ip6 to [::1]:${XTP_TPROXY_PORT} accept"
+  IP6_TPROXY_UDP_RULE="meta l4proto udp th dport @xtp_udp_ports meta mark set ${XTP_FWMARK} tproxy ip6 to [::1]:${XTP_TPROXY_PORT} accept"
+fi
 
 # -------------------------------------------------------------------------
 # 3. nftables 透明代理规则
@@ -635,13 +655,16 @@ ${BYPASS_SADDR_RULES}
     # （内网 UDP 命中 udp_ports 时会从 lan_udp_ports 子链 return 回来）。
     # reject 回 port-unreachable 让客户端立即回落 TCP；放在 TPROXY 规则
     # 之前，故 udp_ports 含 443 时境外 QUIC 也不会进入代理。
+    # 禁止境外 QUIC 是独立策略（reject/drop，不打 mark、不 tproxy），因此不跟随
+    # IPv6 策略路由的成败：它只拦包，不依赖路由表 100。IPv6 策略路由失败时，
+    # 这里仍可能拒掉境外 QUIC，而其余 IPv6 流量走正常转发（不再 TPROXY）。
     ${BAN_QUIC_V4_RULE}
     ${BAN_QUIC_V6_RULE}
 
     meta l4proto tcp th dport @xtp_tcp_ports meta mark set ${XTP_FWMARK} tproxy ip to 127.0.0.1:${XTP_TPROXY_PORT} accept
-    meta l4proto tcp th dport @xtp_tcp_ports meta mark set ${XTP_FWMARK} tproxy ip6 to [::1]:${XTP_TPROXY_PORT} accept
+    ${IP6_TPROXY_TCP_RULE}
     meta l4proto udp th dport @xtp_udp_ports meta mark set ${XTP_FWMARK} tproxy ip to 127.0.0.1:${XTP_TPROXY_PORT} accept
-    meta l4proto udp th dport @xtp_udp_ports meta mark set ${XTP_FWMARK} tproxy ip6 to [::1]:${XTP_TPROXY_PORT} accept
+    ${IP6_TPROXY_UDP_RULE}
   }
 
   chain output {
