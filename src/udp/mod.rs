@@ -31,7 +31,8 @@ use crate::udp::fake::FakeUdpManager;
 use crate::udp::pending::{PendingSniffMap, handle_udp_client_payload, reap_pending_udp_sniff};
 use crate::udp::tproxy::TProxyUdpSocket;
 use crate::util::{
-    hex_encode, is_anyhow_emsgsize, is_io_emsgsize, new_udp_buf, now_secs, reset_udp_buf,
+    UDP_RECV_BUF_SIZE, hex_encode, is_anyhow_emsgsize, is_io_emsgsize, new_udp_buf, now_secs,
+    reset_udp_buf,
 };
 use std::time::Instant;
 
@@ -40,6 +41,25 @@ type UdpKeyLock = Arc<tokio::sync::Mutex<()>>;
 
 // 当前 UDP loop 的 key_lock 表。DashMap 分片锁，减少高并发下的竞争。
 type UdpKeyLocks = Arc<DashMap<UdpSessionKey, UdpKeyLock>>;
+
+/// 会话数到上限。调用方据此把"拒绝新 key"降级为 debug，避免限流时刷屏：
+/// 这属于过载，不是配置或上游故障。
+#[derive(Debug)]
+pub(crate) struct SessionLimitReached;
+
+impl std::fmt::Display for SessionLimitReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UDP session limit reached")
+    }
+}
+
+/// 每个 UDP loop 的会话数上限。
+///
+/// 每个会话带一个接收 task、1~2 个 fd 和一份 `UDP_RECV_BUF_SIZE`（64 KiB）接收缓冲，
+/// 空闲超时前一直占着：没有上限时，客户端每次换源端口就能让内存与 fd 随"新建速率
+/// × 空闲超时"一起涨。上限只拒绝新 key，既有会话不受影响，GC 会在空闲超时后腾出位置。
+/// 1024 个会话约合 64 MiB 缓冲，低内存机型可按需调小。
+const UDP_MAX_SESSIONS: usize = 1024;
 
 pub struct UdpRuntime {
     sessions: Mutex<HashMap<UdpSessionKey, UdpSessionEntry>>,
@@ -101,6 +121,12 @@ impl UdpRuntime {
                     continue;
                 }
                 None => {
+                    // 顺带把"并发建连数"也限住了：Creating 条目同样占名额，
+                    // 所以同时在建的会话不会超过上限。
+                    if sessions.len() >= UDP_MAX_SESSIONS {
+                        drop(sessions);
+                        return Err(anyhow!(SessionLimitReached));
+                    }
                     let notify = Arc::new(tokio::sync::Notify::new());
                     sessions.insert(key, UdpSessionEntry::Creating(notify.clone()));
                     break notify;
@@ -561,7 +587,9 @@ async fn run_direct_udp_recv_loop(
     ready_tx: oneshot::Sender<()>,
 ) -> Result<()> {
     let key = session.key();
-    let mut buf = new_udp_buf();
+    // 这是每个会话独占的缓冲，不参与 split_to/freeze 的零拷贝，用普通 Vec 即可：
+    // new_udp_buf 会按双倍容量分配（128 KiB），乘以会话数就是可观的内存。
+    let mut buf = vec![0u8; UDP_RECV_BUF_SIZE];
     let _ = ready_tx.send(());
 
     // direct 出站不挂回包看门狗：socket 无状态，长时间无回包多半是单向流
@@ -569,7 +597,6 @@ async fn run_direct_udp_recv_loop(
     // （udp_session_timeout_secs）。回包静默看门狗仅用于 SOCKS5 relay
     // （run_socks5_udp_recv_loop），检测失效的僵尸 relay session。
     loop {
-        reset_udp_buf(&mut buf);
         tokio::select! {
             biased;
             _ = session.cancel.cancelled() => {
@@ -618,7 +645,7 @@ async fn run_socks5_udp_recv_loop(
     ready_tx: oneshot::Sender<()>,
 ) -> Result<()> {
     let key = session.key();
-    let mut buf = new_udp_buf();
+    let mut buf = vec![0u8; UDP_RECV_BUF_SIZE];
     let relay_local = relay_sock.local_addr().ok();
 
     let _ = ready_tx.send(());
@@ -632,7 +659,6 @@ async fn run_socks5_udp_recv_loop(
     let mut inject_ok_count: u64 = 0;
 
     loop {
-        reset_udp_buf(&mut buf);
         tokio::select! {
             biased;
             _ = session.cancel.cancelled() => {
@@ -948,6 +974,10 @@ pub async fn run_udp_port_forward(
     Ok(())
 }
 
+/// 等同一个 key 的串行锁的上限。持锁方最长会做一次 SOCKS5 建连
+/// （`connect_timeout_secs`，默认 20s），排队者不该陪着占并发许可。
+const UDP_KEY_LOCK_WAIT: Duration = Duration::from_secs(1);
+
 // 将单个 UDP 包丢进后台 task 处理。
 // 流程：先抢全局并发许可 → 再拿该 key 的串行锁 → 最后 spawn。
 // 如果 Semaphore 已满，直接丢弃报文并打 debug 日志。
@@ -977,7 +1007,22 @@ async fn spawn_udp_packet_handler(
     // 直接使用 payload，无需拷贝；内部函数如果期望 &[u8]，传 &payload
     tokio::spawn(async move {
         let _permit = permit;
-        let _key_guard = key_lock.lock().await;
+        // 持锁方可能正在建会话（SOCKS5 建连最长 connect_timeout_secs），排队等锁的
+        // 任务却各自占着一个并发许可；等太久不如直接丢包，把许可立刻还给别的 key。
+        // 建连期间仍占着一个许可，但并发建连数已被 UDP_MAX_SESSIONS 限住，许可池
+        // 不会被掏空；这里的上限只决定持锁方长期阻塞时，后续报文等多久就丢掉。
+        let _key_guard = match tokio::time::timeout(UDP_KEY_LOCK_WAIT, key_lock.lock()).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                debug!(
+                    kind = ?spec.key.kind,
+                    client = %spec.key.client_addr,
+                    target = %spec.key.target_addr,
+                    "UDP key lock wait timed out, dropping packet"
+                );
+                return;
+            }
+        };
         handle_udp_client_payload(state, pending_sniff, spec, &payload).await;
     });
 }
@@ -1034,6 +1079,54 @@ fn connected_udp_recv_result(
 mod tests {
     use super::*;
     use session::UdpSessionKind;
+
+    /// 会话数到上限后只拒绝新 key：既有的 Ready/Creating 条目不受影响，
+    /// 空出的位置由空闲 GC 释放。
+    #[tokio::test]
+    async fn session_limit_rejects_new_keys() {
+        let state = Arc::new(crate::state::AppState::for_test(
+            r#"
+listen = "127.0.0.1:10810"
+
+[[upstream]]
+id = "test"
+addr = "127.0.0.1:1080"
+"#,
+        ));
+        let runtime = Arc::new(UdpRuntime::new(Duration::from_secs(120)));
+
+        {
+            let mut sessions = runtime.sessions.lock().await;
+            for i in 0..UDP_MAX_SESSIONS {
+                let key = UdpSessionKey {
+                    kind: UdpSessionKind::Tproxy,
+                    client_addr: SocketAddr::from((
+                        [10, 0, (i / 256) as u8, (i % 256) as u8],
+                        1000,
+                    )),
+                    target_addr: "10.9.9.9:53".parse().unwrap(),
+                };
+                sessions.insert(
+                    key,
+                    UdpSessionEntry::Creating(Arc::new(tokio::sync::Notify::new())),
+                );
+            }
+        }
+        assert_eq!(runtime.sessions.lock().await.len(), UDP_MAX_SESSIONS);
+
+        let spec = UdpSessionSpec::for_tproxy(
+            "127.0.0.1:2000".parse().unwrap(),
+            "8.8.8.8:53".parse().unwrap(),
+        );
+        let err = match runtime.get_or_create_udp_session(state, spec).await {
+            Ok(_) => panic!("expected session limit error"),
+            Err(e) => e.to_string(),
+        };
+
+        assert!(err.contains("UDP session limit reached"), "{err}");
+        // 被拒绝的 key 没有留在表里
+        assert_eq!(runtime.sessions.lock().await.len(), UDP_MAX_SESSIONS);
+    }
 
     #[test]
     fn same_key_returns_same_lock() {

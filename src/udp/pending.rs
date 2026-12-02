@@ -179,6 +179,18 @@ pub(crate) async fn forward_udp_payload(
         .await
     {
         Ok(session) => session,
+        Err(e)
+            if e.downcast_ref::<crate::udp::SessionLimitReached>()
+                .is_some() =>
+        {
+            debug!(
+                kind = ?key.kind,
+                client = %key.client_addr,
+                target = %key.target_addr,
+                "UDP session limit reached, dropping packet"
+            );
+            return;
+        }
         Err(e) => {
             warn!(
                 kind = ?key.kind,
