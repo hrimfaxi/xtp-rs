@@ -34,8 +34,11 @@ API_TIMEOUT="${API_TIMEOUT:-5}"                    # 单个 API 请求超时（�
 # QUIC 握手再走一个 HTTP 往返，实测成功的在 0.23~1.7 秒之间，为抖动留余量。
 PROBE_TIMEOUT_MS="${PROBE_TIMEOUT_MS:-8000}"
 # probe 的 curl 侧超时（秒）。必须大于 PROBE_TIMEOUT_MS，否则 curl 先放弃、
-# 服务端那个超时永远到不了。main() 校验完 PROBE_TIMEOUT_MS 后会重算。
-PROBE_CLIENT_TIMEOUT=$((PROBE_TIMEOUT_MS / 1000 + 2))
+# 服务端那个超时永远到不了。这里不能就地算 —— PROBE_TIMEOUT_MS 可能是非法值
+# （`8s` 之类），main() 里的 num_or 还没机会回退，顶层算术就会让脚本直接退出。
+# 因此只在 main() 校验之后赋值；被单测 source 时保持空串，rest_api 回落到
+# API_TIMEOUT。
+PROBE_CLIENT_TIMEOUT=""
 # 采样超过该年龄就不上报，避免隧道空闲或 probe 失败时反复推同一份过期数据。
 MAX_SAMPLE_AGE_MS="${MAX_SAMPLE_AGE_MS:-120000}"
 
@@ -361,16 +364,26 @@ send_json() {
 # 计数方式是"每次失败往文件追加一个字节，用文件大小当计数"：成功后清零
 # 与失败写入可能交错，读-加-写会丢更新，而 O_APPEND 的单字节写入不会。
 # 所以这是一个近似计数，只用来"别让它静默失败"，不承担精确语义。
+# 失败计数文件的当前值（= 累计追加的字节数）。文件不存在或读不出来时按 0。
+# 重定向整个复合命令：文件不存在时 `< file` 的报错由 shell 打出，只给 wc 加
+# 2>/dev/null 拦不住它。
+failure_count() {
+    local n
+
+    n=$( { wc -c < "${1:-/dev/null}"; } 2>/dev/null | tr -d ' ')
+    case "$n" in
+        ''|*[!0-9]*) printf '0\n' ;;
+        *) printf '%s\n' "$n" ;;
+    esac
+}
+
 count_failure() {
     local file="$1" msg="$2" n
 
     [ -n "$file" ] || return 0
 
     printf 'x' >> "$file" 2>/dev/null
-    n=$(wc -c < "$file" 2>/dev/null | tr -d ' ')
-    case "$n" in
-        ''|*[!0-9]*) return 0 ;;
-    esac
+    n=$(failure_count "$file")
 
     # 首次失败立刻报一次（否则要等半个周期才知道坏了），之后每 60 次一条：
     # 判等用 (n % 60) -eq 1，命中的是第 1、61、121… 次。
@@ -886,8 +899,12 @@ tag_url_safe() {
     esac
 }
 
-# 取一次 /api/v1/outbounds 并把响应落到 $JSON_FILE。成功返回 0（并清掉该 pid
-# 的 API 失败计数），失败返回非零并计入计数。
+# 取一次 /api/v1/outbounds 并把响应落到 $JSON_FILE。成功返回 0，失败返回非零
+# 并计入该 pid 的 API 失败计数。
+#
+# 这里**不**清失败计数：一轮里这个函数会被调用十几次，谁成功谁清零的话，
+# 清单 GET 成功就会把采样阶段的失败抹掉，连续失败数永远停在 1（于是每轮都
+# 告警一次，而不是攒到 60 次）。清零由 poll_outbounds 按轮统一做。
 #
 # 先看 curl 自己的退出码，再看 JSON 是否完整可用：超时前收到的半截响应可以
 # "非空但不可用"，只凭非空判断会把一次失败当成 API 可用。两种失败都走计数 +
@@ -909,7 +926,6 @@ fetch_outbounds() {
         return 1
     fi
 
-    clear_api_failures
     return 0
 }
 
@@ -976,6 +992,10 @@ poll_outbounds() {
             continue
         fi
 
+        # 记下本轮开始时的失败计数，收尾时据此决定要不要清零 —— 详见
+        # fetch_outbounds 上方的说明。必须在本轮第一次 API 调用之前取。
+        fail_before=$(failure_count "$API_FAIL_FILE")
+
         # 第一遍取数只为拿到出站 tag 清单：probe 要按 tag 逐个发。
         fetch_outbounds "$host" "$port" "$secret" "$pid" || continue
 
@@ -989,8 +1009,11 @@ poll_outbounds() {
         # MAX_SAMPLE_AGE_MS 就仍然可用。
         #
         # REFRESH_URL 走 JSON 转义，别让 URL 里的引号把报文搞坏。
+        # IFS= 是必须的：默认 IFS 会把 tag 首尾的空白裁掉，而 tag 现在既要拼
+        # 进 probe 的 URL、又要用来精确匹配采样（" foo " 会被裁成 foo，匹配
+        # 不到原 tag，那条出站就漏报了）。
         tags=$(json_outbound_tags "$JSON_FILE" | sort -u)
-        printf '%s\n' "$tags" | while read -r probe_tag; do
+        printf '%s\n' "$tags" | while IFS= read -r probe_tag; do
             [ -n "$probe_tag" ] || continue
 
             if tag_url_safe "$probe_tag"; then
@@ -1044,6 +1067,12 @@ poll_outbounds() {
                     dbg "poll: ERROR failed to report $upstream_id"
             done
         done
+
+        # 整轮都没出现 API 失败才清零：计数要反映的是"连续多少轮拿不到数据"，
+        # 单个 GET 成功不构成"这一轮是好的"。
+        if [ "$(failure_count "$API_FAIL_FILE")" -eq "$fail_before" ]; then
+            clear_api_failures
+        fi
     done
 
     prune_stale_api_failures

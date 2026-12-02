@@ -446,6 +446,23 @@ check_eq 'num_or: 超上限回退' '30' "$(num_or 99999 30 86400)"
 check_eq 'num_or: 四十位数字回退' '30' \
     "$(num_or 9999999999999999999999999999999999999999 30 86400)"
 
+# ---------- 顶层不做算术 ----------
+# PROBE_TIMEOUT_MS 来自 procd 的 env，可能是 `8s` 这类非法值，本该由 main() 里的
+# num_or 回退成 8000。若顶层就地算 curl 侧超时（PROBE_TIMEOUT_MS / 1000 + 2），
+# shell 会在回退之前报算术错误并退出，procd 于是反复重启 —— 配错一个字符就
+# 再也没有数据。这里在子 shell 里复现：source 脚本必须能走到底。
+REPORTER_SH="$(dirname "$0")/../usr/libexec/xtp-rs/stats_reporter.sh"
+
+PROBE_TIMEOUT_MS=8s STATS_REPORTER_TEST=1 sh -c '. "$1" && printf "ok\n"' sh \
+    "$REPORTER_SH" > "$TMPDIR_TEST/bad-timeout.out" 2>&1
+check_eq '非法 PROBE_TIMEOUT_MS 时 source 不致命' 'ok' \
+    "$(cat "$TMPDIR_TEST/bad-timeout.out")"
+check_eq '非法 PROBE_TIMEOUT_MS 时 main() 校验后才算 curl 超时' '8000 10' \
+    "$(PROBE_TIMEOUT_MS=8s STATS_REPORTER_TEST=1 sh -c '
+        . "$1" || exit 1
+        v=$(num_or "$PROBE_TIMEOUT_MS" 8000 3600000)
+        printf "%s %s\n" "$v" "$((v / 1000 + 2))"' sh "$REPORTER_SH")"
+
 # ---------- JSON 取数 ----------
 detect_json_backend
 
@@ -605,6 +622,119 @@ EOF
     printf '{"outbounds":[{"tag":"a","quality":{}}]}' > "$TMPDIR_TEST/nostats.json"
     check_eq 'rest_collect_samples: 无采样的出站正常跳过' '0' \
         "$(rest_collect_samples "$TMPDIR_TEST/nostats.json" | wc -l | tr -d ' ')"
+fi
+
+# ---------- poll_outbounds 的轮内编排 ----------
+# 把外部依赖（pgrep / 进程识别 / 配置解析 / rest_api / send_json）换成桩，只
+# 断言编排本身。三条都是踩过的坑：
+#   1. 每条出站"探完立刻读"，而不是整批探完再读 —— probe 是同步的、失败的要
+#      等满超时，整批的累计耗时能把读取推过 ShadowQUIC 的 30 秒空闲超时；
+#   2. tag 首尾的空白不能被 read 裁掉 —— tag 要用来精确匹配采样，" pad " 被
+#      裁成 pad 就匹配不到，那条出站直接漏报；
+#   3. 失败计数按"轮"清零 —— 单个 GET 成功不代表这一轮是好的，否则清单 GET
+#      一成功就把采样阶段的失败抹掉，连续失败数永远攒不起来。
+if [ -z "$JSON_BACKEND" ]; then
+    printf 'SKIP poll_outbounds 编排用例：本机既无 jq 也无 jsonfilter\n'
+else
+    POLL_DIR="$TMPDIR_TEST/poll"
+    mkdir -p "$POLL_DIR"
+
+    cat > "$POLL_DIR/shadowquic.yaml" <<'EOF'
+restful-api:
+  bind-addr: "127.0.0.1:9090"
+EOF
+
+    # 三条出站：普通 tag、首尾带空格的 tag、没有连接采样的 tag。
+    cat > "$POLL_DIR/outbounds.json" <<'EOF'
+{"outbounds":[
+ {"tag":"p1","quality":{"sq_conn_stats":{
+   "sample_age_ms":1000,
+   "uplink":{"current_mtu":1452,"lost_packets":1,"rtt":1.5,"sent_packets":2},
+   "downlink":{"current_mtu":1400,"lost_packets":0,"rtt":2.5,"sent_packets":3}}}},
+ {"tag":" pad ","quality":{"sq_conn_stats":{
+   "sample_age_ms":1000,
+   "uplink":{"current_mtu":1452,"lost_packets":0,"rtt":3.5,"sent_packets":4},
+   "downlink":{"current_mtu":1452,"lost_packets":0,"rtt":4.5,"sent_packets":5}}}},
+ {"tag":"p3","quality":{"sq_conn_stats":null}}
+]}
+EOF
+
+    POLL_ORDER="$POLL_DIR/order"
+    POLL_SENT="$POLL_DIR/sent"
+    POLL_GET_N="$POLL_DIR/get-n"
+
+    # 桩：只认一个 shadowquic 进程、配置路径固定。GET 的调用次数与"第几次
+    # 失败"都落盘 —— poll_outbounds 的管道子 shell 里变量传不出来。
+    pgrep() { printf '%s\n' "$$"; }
+    is_shadowquic_pid() { return 0; }
+    get_config_path() { printf '%s\n' "$POLL_DIR/shadowquic.yaml"; }
+    send_json() { printf '%s\n' "$1" >> "$POLL_SENT"; return 0; }
+    rest_api() {
+        local n
+
+        printf '%s %s\n' "$4" "$5" >> "$POLL_ORDER"
+        [ "$4" = "GET" ] || return 0
+
+        n=$(cat "$POLL_GET_N" 2>/dev/null)
+        case "$n" in ''|*[!0-9]*) n=0 ;; esac
+        n=$((n + 1))
+        printf '%s\n' "$n" > "$POLL_GET_N"
+
+        for bad in ${POLL_FAIL_GETS:-}; do
+            [ "$n" -eq "$bad" ] && return 1
+        done
+
+        cat "$POLL_DIR/outbounds.json"
+        return 0
+    }
+
+    STATE_DIR="$POLL_DIR/state"
+    mkdir -p "$STATE_DIR"
+    JSON_FILE="$POLL_DIR/poll.json"
+    SEND_FAIL_FILE="$POLL_DIR/send-failures"
+    API_FAIL_FILE="$STATE_DIR/api-failures.$$"
+    PROBE_TIMEOUT_MS=8000
+    PROBE_CLIENT_TIMEOUT=10
+
+    poll_round() {
+        : > "$POLL_ORDER"
+        : > "$POLL_SENT"
+        printf '0\n' > "$POLL_GET_N"
+        poll_outbounds
+    }
+
+    # --- 顺序与 tag 保真 ---
+    POLL_FAIL_GETS=
+    poll_round
+
+    check_eq 'poll: 先取清单' 'GET /api/v1/outbounds' "$(head -1 "$POLL_ORDER")"
+    check_eq 'poll: 取数次数（1 次清单 + 每条出站 1 次）' '4' \
+        "$(grep -c '^GET ' "$POLL_ORDER")"
+    check_eq 'poll: 只探 URL 路径安全的 tag（带空格的跳过）' '2' \
+        "$(grep -c '^POST ' "$POLL_ORDER")"
+    awk '/^POST / && (getline nxt) && nxt !~ /^GET / { bad = 1 }
+         END { exit bad ? 1 : 0 }' "$POLL_ORDER"
+    check_rc 'poll: 每次 probe 之后立刻取一次（不整批探完再读）' zero $?
+
+    check_eq 'poll: 有采样的两条各报上下行' '4' \
+        "$(wc -l < "$POLL_SENT" | tr -d ' ')"
+    check_eq 'poll: tag 首尾空白原样保留' '2' \
+        "$(grep -c '"upstream_id":"shadowquic_ pad "' "$POLL_SENT")"
+    check_eq 'poll: tag 首尾空白未被裁掉' '0' \
+        "$(grep -c '"upstream_id":"shadowquic_pad"' "$POLL_SENT")"
+
+    # --- 失败计数按轮清零 ---
+    # 第 2、3 次 GET（两条出站的采样读取）失败、第 4 次成功：一轮结束时计数
+    # 必须还是 2。若某个 GET 一成功就清零，计数会归 0，连续失败永远攒不起来。
+    POLL_FAIL_GETS="2 3"
+    poll_round
+    check_eq 'poll: 清单 GET 成功不清掉采样阶段的失败' '2' \
+        "$(failure_count "$API_FAIL_FILE")"
+
+    POLL_FAIL_GETS=
+    poll_round
+    check_eq 'poll: 整轮干净时清零失败计数' '0' \
+        "$(failure_count "$API_FAIL_FILE")"
 fi
 
 # ---------- 真 jsonfilter 后端 ----------
