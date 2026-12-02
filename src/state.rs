@@ -311,9 +311,6 @@ pub struct AppState {
     #[cfg(test)]
     cache_clock: Option<(Instant, Arc<std::sync::atomic::AtomicU64>)>,
     #[cfg(feature = "geosite")]
-    #[allow(dead_code)]
-    pub geosite: Option<Arc<GeositeIndex>>,
-    #[cfg(feature = "geosite")]
     compiled_geosite: Option<CompiledGeosite>,
 }
 
@@ -344,24 +341,6 @@ impl From<i32> for GeositeDomainType {
             2 => Self::Domain,
             3 => Self::Full,
             other => Self::Unknown(other),
-        }
-    }
-}
-
-#[cfg(feature = "geosite")]
-#[allow(dead_code)]
-fn geosite_domain_match(rule: &crate::geosite::Domain, domain: &str) -> bool {
-    let domain = canonical_domain(domain);
-    let value = canonical_domain(&rule.value);
-
-    match GeositeDomainType::from(rule.r#type) {
-        GeositeDomainType::Plain => !value.is_empty() && domain.contains(&value),
-        GeositeDomainType::Regex => false, // 不支持正则
-        GeositeDomainType::Domain => domain_matches_suffix(&domain, &value),
-        GeositeDomainType::Full => !value.is_empty() && domain == value,
-        GeositeDomainType::Unknown(t) => {
-            trace!(rule_type = t, value = %rule.value, "unknown geosite domain type");
-            false
         }
     }
 }
@@ -881,8 +860,12 @@ impl AppState {
             None
         };
 
+        // 原始索引只在编译期用一次，之后释放：它装的是这些 tag 的全部域名与属性，
+        // 内容与编译副本（HashSet< 字符串 >）重复，同时常驻纯属白占内存。
         #[cfg(feature = "geosite")]
         let compiled_geosite = geosite.as_ref().map(|geo| compile_geosite(geo));
+        #[cfg(feature = "geosite")]
+        drop(geosite);
 
         #[cfg(not(feature = "geosite"))]
         {
@@ -1017,7 +1000,6 @@ impl AppState {
             #[cfg(test)]
             cache_clock: None,
             #[cfg(feature = "geosite")]
-            geosite,
             #[cfg(feature = "geosite")]
             compiled_geosite,
         })
@@ -1332,8 +1314,6 @@ impl AppState {
             route_cache_ttl,
             upstream_cache: DashMap::new(),
             cache_clock: None,
-            #[cfg(feature = "geosite")]
-            geosite: None,
             #[cfg(feature = "geosite")]
             compiled_geosite: None,
         }
@@ -2290,6 +2270,113 @@ addr = "127.0.0.1:1080"
         state.force_socks5_domains = DomainSet::compile(&[".proxy.example".to_string()]);
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
         assert!(!state.should_direct(ip, Some("a.proxy.example")));
+    }
+
+    #[cfg(feature = "geosite")]
+    fn geosite_rule(rule_type: i32, value: &str) -> crate::geosite::Domain {
+        crate::geosite::Domain {
+            r#type: rule_type,
+            value: value.to_string(),
+            attribute: Vec::new(),
+        }
+    }
+
+    /// 四种 rule type 各自的语义，含后缀的标签边界（notsuffix.example.com 不能
+    /// 命中 suffix.example.com）、Regex/未知类型忽略、空值跳过。
+    #[cfg(feature = "geosite")]
+    #[test]
+    fn compiled_geosite_matches_by_rule_type() {
+        let mut index: GeositeIndex = HashMap::new();
+        index.insert(
+            "gfw".to_string(),
+            vec![
+                geosite_rule(3, "full.example.com"),
+                geosite_rule(2, "suffix.example.com"),
+                geosite_rule(0, "token"),
+                geosite_rule(1, ".*regex.*"),
+                geosite_rule(9, "unknown.example.com"),
+                geosite_rule(2, "."),
+            ],
+        );
+        let compiled = compile_geosite(&index);
+
+        assert!(compiled_geosite_contains(
+            &compiled,
+            "gfw",
+            "full.example.com"
+        ));
+        assert!(!compiled_geosite_contains(
+            &compiled,
+            "gfw",
+            "sub.full.example.com"
+        ));
+
+        assert!(compiled_geosite_contains(
+            &compiled,
+            "gfw",
+            "suffix.example.com"
+        ));
+        assert!(compiled_geosite_contains(
+            &compiled,
+            "gfw",
+            "a.b.suffix.example.com"
+        ));
+        assert!(!compiled_geosite_contains(
+            &compiled,
+            "gfw",
+            "notsuffix.example.com"
+        ));
+
+        assert!(compiled_geosite_contains(
+            &compiled,
+            "gfw",
+            "x.token.example"
+        ));
+        assert!(!compiled_geosite_contains(
+            &compiled,
+            "gfw",
+            "regex.example"
+        ));
+
+        // 没配置的 tag 不命中
+        assert!(!compiled_geosite_contains(
+            &compiled,
+            "cn",
+            "full.example.com"
+        ));
+    }
+
+    /// 同一域名同时命中 proxy tag 与 direct tag 时，代理胜出（文档承诺的顺序）。
+    #[cfg(feature = "geosite")]
+    #[test]
+    fn proxy_geosite_tag_wins_over_direct_tag() {
+        let mut state = minimal_app_state();
+        let mut index: GeositeIndex = HashMap::new();
+        index.insert(
+            "both".to_string(),
+            vec![geosite_rule(2, "both.example.com")],
+        );
+        state.compiled_geosite = Some(compile_geosite(&index));
+        state.config.proxy_geosite_tags = vec!["both".to_string()];
+        state.config.direct_geosite_tags = vec!["both".to_string()];
+
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        assert!(!state.should_direct(ip, Some("a.both.example.com")));
+    }
+
+    /// direct tag 命中即直连，且不改动未命中的域名。
+    #[cfg(feature = "geosite")]
+    #[test]
+    fn direct_geosite_tag_forces_direct() {
+        let mut state = minimal_app_state();
+        let mut index: GeositeIndex = HashMap::new();
+        index.insert("cn".to_string(), vec![geosite_rule(2, "cn.example.com")]);
+        state.compiled_geosite = Some(compile_geosite(&index));
+        state.config.direct_geosite_tags = vec!["cn".to_string()];
+
+        let ip: IpAddr = "1.2.3.4".parse().unwrap();
+        assert!(state.should_direct(ip, Some("x.cn.example.com")));
+        assert!(!state.should_direct(ip, Some("x.other.example.com")));
     }
 
     #[test]
