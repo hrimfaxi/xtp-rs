@@ -174,13 +174,48 @@ normalize_port_list() (
 # 存在性检查（用于幂等添加/删除）
 # -------------------------------------------------------------------------
 
+# 策略路由规则的匹配模式（ERE），对应 `ip rule show` 的规范输出：
+#
+#   32765:	from all fwmark 0x1 lookup 100
+#
+# 逐项收紧，每一处都堵住一种"不是我们的规则却被当成存在"的误判：
+#   - ^[0-9]+: 行首锚定：`not from all fwmark 0x1 lookup 100` 语义相反，不能算；
+#   - from all 必须紧邻 fwmark：带 from/iif/oif 等选择器的规则作用范围不同；
+#   - 只认不带掩码的写法：`fwmark 0x1/0xff` 是部分掩码，与我们的全掩码规则不等价；
+#   - 表号后只能有空白到行尾：不只防 "lookup 100" 匹到 "lookup 1000"，也排除
+#     "lookup 100 suppress_prefixlength 0" 这类带额外属性的规则——它会抑制该表的
+#     默认路由，与脚本需要的普通 lookup 不等价。
+# 反向漏判的代价只是重复添加一条同样的规则（卸载时删掉其中一条，残留规则指向
+# 已删除的表，查不到路由会继续走后面的规则，不影响转发）。
+ip_rule_pattern() {
+  printf '^[0-9]+:[[:space:]]+from all fwmark 0x%x lookup %s[[:space:]]*$' \
+    "$1" "$2"
+}
+
+# 取出规范规则的 pref（首列），没有则输出空。
+#
+# 这只用于存在性判断。注意 pref 在 Linux RPDB 里**不是**唯一键：同族同表可以
+# 有多条规则共享同一优先级，所以删除不能只靠它，见 del_ip_rule。
+# $1: fwmark  $2: table id
+ip_rule_pref() {
+  ip_cmd rule show 2>/dev/null \
+    | command grep -E "$(ip_rule_pattern "$1" "$2")" \
+    | head -n 1 | cut -d: -f1
+}
+
+ip6_rule_pref() {
+  ip_cmd -6 rule show 2>/dev/null \
+    | command grep -E "$(ip_rule_pattern "$1" "$2")" \
+    | head -n 1 | cut -d: -f1
+}
+
 # $1: fwmark  $2: table id
 has_ip_rule() {
-  ip_cmd rule show 2>/dev/null | command grep -q "fwmark.*lookup ${2}"
+  [ -n "$(ip_rule_pref "$1" "$2")" ]
 }
 
 has_ip6_rule() {
-  ip_cmd -6 rule show 2>/dev/null | command grep -q "fwmark.*lookup ${2}"
+  [ -n "$(ip6_rule_pref "$1" "$2")" ]
 }
 
 # $1: table id
@@ -232,10 +267,30 @@ add_ip_rule() {
   fi
 }
 
+# 只删除由 ip_rule_pattern 精确定位到的那一条。
+#
+# 为什么不能只按 pref 删：Linux RPDB 的 pref 不是唯一键，同族同表允许多条规则
+# 共享同一优先级（实测 iproute2 6.18 可以 `ip rule add pref 33000 ...` 两次），
+# 而 `ip rule del pref N` 删的是该优先级里排在最前面的那条，未必是我们的。
+#
+# 所以：先取一次完整快照，定位规范规则 → 若该 pref 在快照里不唯一，告警并跳过
+# （宁可不删，也不误删别人的规则）；唯一时才删，且删除命令同时带上 pref、
+# fwmark 与 table，让内核再核对一遍它能核对的字段（快照之后若该 pref 被别的
+# 规则顶替，这层核对会挡住）。快照与删除不是原子操作，不对"期间别的进程改
+# 规则"做完整保证。
 del_ip_rule() {
-  if has_ip_rule "$1" "$2"; then
-    ip_cmd rule del fwmark "$1" table "$2"
+  _xtp_snap=$(ip_cmd rule show 2>/dev/null)
+  _xtp_line=$(printf '%s\n' "$_xtp_snap" \
+    | command grep -E "$(ip_rule_pattern "$1" "$2")" | head -n 1)
+  [ -n "$_xtp_line" ] || return 0
+  _xtp_pref=${_xtp_line%%:*}
+  _xtp_shared=$(printf '%s\n' "$_xtp_snap" | command grep -c "^${_xtp_pref}:")
+  if [ "$_xtp_shared" -ne 1 ]; then
+    printf 'xtp-rs: warning: %s IPv4 policy rules share pref %s; not deleting (remove the conflicting rule manually)\n' \
+      "$_xtp_shared" "$_xtp_pref" >&2
+    return 0
   fi
+  ip_cmd rule del pref "$_xtp_pref" fwmark "$1" table "$2"
 }
 
 add_ip_route() {
@@ -270,9 +325,18 @@ add_ip6_rule() {
 }
 
 del_ip6_rule() {
-  if has_ip6_rule "$1" "$2"; then
-    ip_cmd -6 rule del fwmark "$1" table "$2"
+  _xtp_snap=$(ip_cmd -6 rule show 2>/dev/null)
+  _xtp_line=$(printf '%s\n' "$_xtp_snap" \
+    | command grep -E "$(ip_rule_pattern "$1" "$2")" | head -n 1)
+  [ -n "$_xtp_line" ] || return 0
+  _xtp_pref=${_xtp_line%%:*}
+  _xtp_shared=$(printf '%s\n' "$_xtp_snap" | command grep -c "^${_xtp_pref}:")
+  if [ "$_xtp_shared" -ne 1 ]; then
+    printf 'xtp-rs: warning: %s IPv6 policy rules share pref %s; not deleting (remove the conflicting rule manually)\n' \
+      "$_xtp_shared" "$_xtp_pref" >&2
+    return 0
   fi
+  ip_cmd -6 rule del pref "$_xtp_pref" fwmark "$1" table "$2"
 }
 
 add_ip6_route() {
