@@ -2,10 +2,15 @@
 
 # 只走 RESTful API 的性能上报 daemon（logread 模式已移除）。
 #
-# 数据来源只有 ShadowQUIC 的 REST API：
+# 数据来源只有 ShadowQUIC 的 REST API，一轮的顺序是：
 #
-#   1. GET  /api/v1/outbounds              取各出站的上/下行连接采样；
-#   2. POST /api/v1/outbounds/<tag>/probe   喂一次流量，让采样下轮可读。
+#   1. GET  /api/v1/outbounds              取出站清单；
+#   2. POST /api/v1/outbounds/<tag>/probe   逐个喂流量，触发采样刷新；
+#   3. GET  /api/v1/outbounds              再取一次，读刚刷新的采样并上报。
+#
+# probe 必须排在取采样之前：采样由 probe 触发的 print_stats 写入，且随连接
+# 一起失效（ShadowQUIC 的连接空闲 30 秒即断开），先读后探读到的是上一轮的
+# 旧采样，往往已经过期。
 #
 # 因此每个 ShadowQUIC 进程的配置里都必须有顶层 `restful-api:` 段：没有这一段，
 # 或者这一段解析不出来，一律报错退出 —— 这个版本没有日志回落路径，静默跳过
@@ -23,7 +28,10 @@ REFRESH_INTERVAL="${REFRESH_INTERVAL:-30}"   # 取数 / 喂流量周期（秒）
 REFRESH_URL="${REFRESH_URL:-http://cp.cloudflare.com/generate_204}"   # 探测目标 URL
 
 API_TIMEOUT="${API_TIMEOUT:-5}"                    # 单个 API 请求超时（秒）
-PROBE_TIMEOUT_MS="${PROBE_TIMEOUT_MS:-3000}"       # probe 喂流量超时（毫秒）
+# probe 喂流量超时（毫秒）。冷连接要现做一次 QUIC 握手再走一个 HTTP 往返，
+# 实测 0.5~2.1 秒：3000 会把本可成功的 probe 判死，而 probe 一失败采样就
+# 不刷新、该出站整轮不上报。
+PROBE_TIMEOUT_MS="${PROBE_TIMEOUT_MS:-8000}"
 # 采样超过该年龄就不上报，避免隧道空闲或 probe 失败时反复推同一份过期数据。
 MAX_SAMPLE_AGE_MS="${MAX_SAMPLE_AGE_MS:-120000}"
 
@@ -794,10 +802,11 @@ rest_collect_samples() {
         esac
         identified=$((identified + 1))
 
-        # sample_age_ms 缺失或非数字时无法判断新鲜度：整条出站跳过，
-        # 绝不当成 0（否则过期采样会被永远当成最新数据反复上报）。
+        # sq_conn_stats 整块为 null 时（该出站此刻没有活着的连接，或刚重连
+        # 还没采过样）连 sample_age_ms 一起没有：没有采样就无从判断新鲜度，
+        # 整条出站跳过，绝不当成 0（否则过期采样会被永远当成最新数据反复上报）。
         if ! age=$(json_get "$file" "$base.quality.sq_conn_stats.sample_age_ms"); then
-            dbg "api: tag=$tag has no sample_age_ms, skipped"
+            dbg "api: tag=$tag has no connection sample, skipped"
             continue
         fi
         if ! is_uint_range "$age" "$COUNTER_MAX"; then
@@ -861,7 +870,33 @@ tag_url_safe() {
     esac
 }
 
-# 轮询一轮：逐个 ShadowQUIC 进程取数、上报，并 probe 一次喂流量。
+# 取一次 /api/v1/outbounds 并把响应落到 $JSON_FILE。成功返回 0，失败返回
+# 非零并计入该 pid 的 API 失败计数。
+#
+# 先看 curl 自己的退出码，再看 JSON 是否完整可用：超时前收到的半截响应可以
+# "非空但不可用"，只凭非空判断会把一次失败当成 API 可用。两种失败都走计数 +
+# 节流 syslog：REST-only 之后没有日志回落路径，只剩 debug 日志的话，"服务
+# 活着但一直没有数据"会一直不报警。
+fetch_outbounds() {
+    local host="$1" port="$2" secret="$3" pid="$4"
+
+    if ! rest_api "$host" "$port" "$secret" GET /api/v1/outbounds \
+        > "$JSON_FILE"; then
+        dbg "poll: PID=$pid API request failed at $host:$port, retry next round"
+        count_api_failure "pid=$pid host=$host port=$port request failed"
+        return 1
+    fi
+
+    if [ ! -s "$JSON_FILE" ] || ! json_has_outbounds "$JSON_FILE"; then
+        dbg "poll: PID=$pid API returned unusable payload, retry next round"
+        count_api_failure "pid=$pid host=$host port=$port unusable payload"
+        return 1
+    fi
+
+    return 0
+}
+
+# 轮询一轮：逐个 ShadowQUIC 进程取出站清单、probe 喂流量、再取采样上报。
 # 配置里没有（或解析不出）`restful-api:` 段时退出 —— 这个版本只走
 # RESTful API，没有日志回落路径。
 poll_outbounds() {
@@ -924,22 +959,30 @@ poll_outbounds() {
             continue
         fi
 
-        # 先看 curl 自己的退出码，再看 JSON 是否完整可用：超时前收到的半截
-        # 响应可以"非空但不可用"，只凭非空判断会把一次失败当成 API 可用。
-        # 三种失败都走计数 + 节流 syslog：REST-only 之后没有日志回落路径，
-        # 只剩 debug 日志的话，"服务活着但一直没有数据"会一直不报警。
-        if ! rest_api "$host" "$port" "$secret" GET /api/v1/outbounds \
-            > "$JSON_FILE"; then
-            dbg "poll: PID=$pid API request failed at $host:$port, retry next round"
-            count_api_failure "pid=$pid host=$host port=$port request failed"
-            continue
-        fi
+        # 第一遍取数只为拿到出站 tag 清单：probe 要按 tag 逐个发。
+        fetch_outbounds "$host" "$port" "$secret" "$pid" || continue
 
-        if [ ! -s "$JSON_FILE" ] || ! json_has_outbounds "$JSON_FILE"; then
-            dbg "poll: PID=$pid API returned unusable payload, retry next round"
-            count_api_failure "pid=$pid host=$host port=$port unusable payload"
-            continue
-        fi
+        # 先 probe 再取采样。采样由 probe 触发的 print_stats 写入，且随连接
+        # 一起失效（空闲 30 秒即断开），所以必须在读之前喂流量；先读后探读到
+        # 的是上一轮的旧采样，往往已经过期，出站会被整条跳过。每个出站都探：
+        # 采样正是靠 probe 刷新的，冷启动时没有任何采样，走的也是这条路。
+        #
+        # REFRESH_URL 走 JSON 转义，别让 URL 里的引号把报文搞坏。
+        json_outbound_tags "$JSON_FILE" | sort -u | while read -r tag; do
+            [ -n "$tag" ] || continue
+            if ! tag_url_safe "$tag"; then
+                dbg "poll: skip probe for tag=$tag (not URL-path safe)"
+                continue
+            fi
+            rest_api "$host" "$port" "$secret" POST \
+                "/api/v1/outbounds/$tag/probe" \
+                "{\"url\":\"$(json_escape "$REFRESH_URL")\",\"timeout_ms\":$PROBE_TIMEOUT_MS}" \
+                >/dev/null ||
+                dbg "poll: probe failed tag=$tag (ignored)"
+        done
+
+        # 再取一次，这次读到的是本轮 probe 刚刷新的采样。
+        fetch_outbounds "$host" "$port" "$secret" "$pid" || continue
 
         samples=$(rest_collect_samples "$JSON_FILE")
         if [ $? -ne 0 ]; then
@@ -981,26 +1024,6 @@ poll_outbounds() {
             send_json "$json_string" ||
                 dbg "poll: ERROR failed to report $upstream_id"
         done
-
-        # 再用 probe 端点喂一次流量，让 ShadowQUIC 刷新连接采样（它会经
-        # outbound.handle 打开会话并触发 print_stats），供下一轮读取。
-        # 每个出站都探：采样正是靠 probe 刷新的，上面因过期或缺失被跳过
-        # 上报的出站尤其需要，否则它永远刷新不出来。冷启动时没有任何
-        # 采样，走的也是这条路。
-        #
-        # REFRESH_URL 走 JSON 转义，别让 URL 里的引号把报文搞坏。
-        json_outbound_tags "$JSON_FILE" | sort -u | while read -r tag; do
-            [ -n "$tag" ] || continue
-            if ! tag_url_safe "$tag"; then
-                dbg "poll: skip probe for tag=$tag (not URL-path safe)"
-                continue
-            fi
-            rest_api "$host" "$port" "$secret" POST \
-                "/api/v1/outbounds/$tag/probe" \
-                "{\"url\":\"$(json_escape "$REFRESH_URL")\",\"timeout_ms\":$PROBE_TIMEOUT_MS}" \
-                >/dev/null ||
-                dbg "poll: probe failed tag=$tag (ignored)"
-        done
     done
 
     prune_stale_api_failures
@@ -1032,7 +1055,7 @@ main() {
     REFRESH_INTERVAL=$interval
 
     API_TIMEOUT=$(num_or "$API_TIMEOUT" 5 3600)
-    PROBE_TIMEOUT_MS=$(num_or "$PROBE_TIMEOUT_MS" 3000 3600000)
+    PROBE_TIMEOUT_MS=$(num_or "$PROBE_TIMEOUT_MS" 8000 3600000)
     MAX_SAMPLE_AGE_MS=$(num_or "$MAX_SAMPLE_AGE_MS" 120000 86400000)
 
     # 只走 RESTful API，三件依赖缺一不可，缺了就别假装在跑。

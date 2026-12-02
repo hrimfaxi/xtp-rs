@@ -216,7 +216,7 @@ XTP_TCP_PORTS="80 443" XTP_BYPASS_CHNROUTE=1 /usr/libexec/xtp-rs/setup-xtp-rs.sh
 
 | 条件 | 行为 |
 |------|------|
-| 该进程的配置文件里有顶层 `restful-api:` 段，且 `/api/v1/outbounds` 能取到数据 | 轮询 API 取连接采样，并用 `POST /api/v1/outbounds/{tag}/probe` 主动喂流量刷新采样 |
+| 该进程的配置文件里有顶层 `restful-api:` 段，且 `/api/v1/outbounds` 能取到数据 | 每轮先用 `POST /api/v1/outbounds/{tag}/probe` 逐个喂流量刷新采样，再取一次 `/api/v1/outbounds` 读采样并上报 |
 | 配置里没有 `restful-api:` 段，或这一段解析不出来 | **报错退出**（`ERROR:` 写 syslog，由 procd 重启，问题不修就一直报） |
 | 段存在但 API 一时连不上 | 本轮跳过，下一轮重试；`DEBUG=1` 时记入 debug 日志 |
 
@@ -239,7 +239,7 @@ API 响应由 `jq` 或 `jsonfilter` 解析（脚本不再自己解析 JSON）：
 - 结构与标签同样交叉校验：`outbounds` 为空、数组长度与 tag 数量不一致（有出站缺 tag）、某条出站取不出 tag，都按"响应不可用"处理并跳过本轮 —— 不做静默跳过，否则错位的数据会被报上去。例外是数组元素本身为 `null`：`jsonfilter` 无法把"元素是 null"和"下标越界"区分开，两个后端统一按"该元素不存在"处理；
 - 只认 `argv[0]` 的 basename 以 `shadowquic` 开头的进程：`pgrep -f` 会把命令行里带 "shadowquic" 的无关进程（编辑器、`tail`）一起命中，"没有 `restful-api` 段就退出"是致命判定，不能被这类进程触发；
 - API 请求带 `--noproxy '*'`：本机管理接口必须直连，否则环境里配了 `http_proxy` 时请求（连同 Bearer secret）会被送进代理；
-- 出站的 `sample_age_ms` 缺失或非数字时**整条出站跳过**，不按 0 处理（否则过期采样会被当成最新数据反复上报）；过期判断用 `awk` 比较而不是 shell 的 `test` —— 超出整数范围的年龄会让 `test` 报错，而 `if` 里"报错"等于"不过期"；
+- `sq_conn_stats` 整块为 `null` 时（该出站此刻没有活着的连接，或刚重连还没采过样）连 `sample_age_ms` 一起没有，此时**整条出站跳过**，不按 0 处理（否则过期采样会被当成最新数据反复上报）；过期判断用 `awk` 比较而不是 shell 的 `test` —— 超出整数范围的年龄会让 `test` 报错，而 `if` 里"报错"等于"不过期"；
 - 计数器、`rtt`、`mtu` 逐字段校验，任一字段不可用就跳过该方向：整数字段拒绝前导 0（`printf %d` 会按八进制解析）与超长数字（`lost`/`sent`/`sample_age_ms` 限制在 18 位内、`mtu` 限定 `0..65535`），`rtt` 接受 JSON 科学计数法（`jq` 会印成 `1E-7`）但限定在 `0..10^7 ms`（约 2.7 小时）。位数上限是"拒绝不可信的离谱值"：`shadowquic` 侧是 u64（最多 20 位），真实计数远到不了 18 位，而计数到 double 溢出量级（309 位以上）时 `lost/(sent+1)` 会算出 `-nan` 并被 `printf` 原样拼进报文、得到非法 JSON；算出来的 `loss_rate` 若不是纯十进制数也不发；
 - probe 端点的 tag 直接拼在 URL 路径里，只有 `[A-Za-z0-9._~-]` 的 tag 会被 probe（其它字符不再尝试，避免 URL 语义破坏请求），但不影响该出站的采样上报；
 - `bind-addr` 只接受 `主机:端口` 且主机字符集限定为字母数字与 `.` `_` `-`（IPv6 方括号内为十六进制/冒号/点）、端口最多 5 位：这个值会被直接拼进 URL，放行 `/` `?` `#` `@` 等于让配置文件决定请求打到哪个端点；
@@ -258,11 +258,13 @@ API 响应由 `jq` 或 `jsonfilter` 解析（脚本不再自己解析 JSON）：
 | `REFRESH_INTERVAL` | `30` | 取数 / 喂流量周期（秒） |
 | `REFRESH_URL` | `http://cp.cloudflare.com/generate_204` | probe 目标，仅支持 `http://`，且需 2xx |
 | `API_TIMEOUT` | `5` | 单个 API 请求超时（秒） |
-| `PROBE_TIMEOUT_MS` | `3000` | probe 超时（毫秒） |
+| `PROBE_TIMEOUT_MS` | `8000` | probe 超时（毫秒）。冷连接要现做一次 QUIC 握手再走一个 HTTP 往返，实测 0.5~2.1 秒，配小了会把本可成功的 probe 判死 |
 | `MAX_SAMPLE_AGE_MS` | `120000` | 采样年龄超过该值不再上报，避免隧道空闲时反复推过期数据 |
 
 > [!NOTE]
-> API 返回的 `sq_conn_stats` 只在**连接已建立且数据面刷新过采样**后才有值（ShadowQUIC 的 `print_stats` 在发起代理请求时触发、10 秒节流）。所以脚本每轮都会 probe 一次喂流量；若 probe 目标不可达且链路上本来没有流量，会因采样过期而不上报，评分随之按 `quic_stale_secs` 衰减。
+> API 返回的 `sq_conn_stats` 只在**连接已建立且数据面刷新过采样**后才有值（ShadowQUIC 的 `print_stats` 在发起代理请求时触发、10 秒节流），而且它随连接一起失效：连接空闲 30 秒即断开，断开后采样立刻不可见。所以脚本每轮都**先 probe 喂流量、再取采样**——顺序反过来读到的是上一轮的旧采样，多半已经过期。若 probe 目标不可达且链路上本来没有流量，仍会因拿不到采样而不上报，评分随之按 `quic_stale_secs` 衰减。
+>
+> 相应地，`REFRESH_INTERVAL` 不宜配到 10 秒以下：`print_stats` 自带 10 秒节流，比这更频繁的 probe 不会刷新采样。出站侧配 `keep_alive_interval`（ShadowQUIC 默认 0 = 不保活，取值需小于 30 秒空闲时间）可以让连接不因空闲断开，采样持续可读。
 
 ### 5.2 安装、依赖与上报格式
 
