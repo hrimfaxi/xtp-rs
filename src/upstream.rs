@@ -2422,6 +2422,20 @@ mod tests {
             .unwrap_or(0)
     }
 
+    /// 当前环境下这个 fd 读不到 `TCP_INFO` 时跳过一个用例。
+    ///
+    /// qemu-user 把所有 TCP 层 getsockopt 当 int 选项处理：只给内核 4 字节 buffer
+    /// 并把 optlen 回写成 4，结构体型选项因此永远拿不到（cross 的 ARM 测试矩阵全部
+    /// 跑在 qemu 里）。真机 syscall 直通不受影响，所以跳过而不是失败 —— 但断言不能
+    /// 悄悄退化成一个恒真的空跑，必须显式打一行跳过原因。
+    fn skip_without_tcp_info(fd: std::os::fd::RawFd) -> bool {
+        if get_tcp_info_ext_raw(fd).is_some() {
+            return false;
+        }
+        eprintln!("跳过：当前环境读不到 TCP_INFO（qemu-user 只透传 int 型选项）");
+        true
+    }
+
     /// 有界等待：发送端的 `tcpi_bytes_acked` 真正超过 `baseline`。
     ///
     /// 两个都容易写错：对端 read() 成功只说明内核收到了数据，不代表发送端已经
@@ -2457,6 +2471,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let mut client = TcpStream::connect(addr).unwrap();
         let (mut server, _) = listener.accept().unwrap();
+        if skip_without_tcp_info(client.as_raw_fd()) {
+            return;
+        }
 
         let up = make_upstream("bh-window");
 
@@ -2524,6 +2541,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let mut client = TcpStream::connect(addr).unwrap();
         let (mut server, _) = listener.accept().unwrap();
+        if skip_without_tcp_info(client.as_raw_fd()) {
+            return;
+        }
 
         let up = make_upstream("mixed-window");
 
@@ -2566,6 +2586,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let client = TcpStream::connect(addr).await.unwrap();
         let (_server, _) = listener.accept().await.unwrap();
+        if skip_without_tcp_info(client.as_raw_fd()) {
+            return;
+        }
 
         let up = make_upstream("baseline");
         let _token = up.track(client.as_raw_fd());
@@ -3888,11 +3911,7 @@ mod tests {
         let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
 
-        // qemu-user 把所有 TCP 层 getsockopt 当 int 选项处理：只给内核 4 字节 buffer
-        // 并把 optlen 回写成 4，TCP_INFO 结构体因此拿不到（cross 跑 aarch64/armv7
-        // 测试时必然如此）。真机 syscall 直通不受影响，所以这里跳过而不是失败。
-        if get_tcp_info_ext_raw(client.as_raw_fd()).is_none() {
-            eprintln!("跳过：当前环境读不到 TCP_INFO（qemu-user 只透传 int 型选项）");
+        if skip_without_tcp_info(client.as_raw_fd()) {
             return;
         }
 
