@@ -526,7 +526,9 @@ impl AppState {
             ProxyMode::Smart => {}
         }
 
-        let cache_active = !self.route_cache_ttl.is_zero();
+        // 关掉缓存时（ttl=0 或 route_cache_max=0）连 map 都不碰：两者都是"不
+        // 缓存"的意思，让读写路径直接短路，不必靠 insert 里的满了判断兜住。
+        let cache_active = !self.route_cache_ttl.is_zero() && self.config.route_cache_max > 0;
 
         // 域名规则：force_socks5_domains > force_direct_domains > geosite
         // 不经过 cache，每次请求都完整执行
@@ -648,7 +650,7 @@ impl AppState {
         target_ip: IpAddr,
         domain: Option<&str>,
     ) -> Option<Arc<Upstream>> {
-        if self.route_cache_ttl.is_zero() {
+        if self.route_cache_ttl.is_zero() || self.config.route_cache_max == 0 {
             return None;
         }
         let key = (client_ip, target_ip, normalize_domain(domain));
@@ -669,7 +671,7 @@ impl AppState {
         domain: Option<&str>,
         up: &Arc<Upstream>,
     ) {
-        if self.route_cache_ttl.is_zero() {
+        if self.route_cache_ttl.is_zero() || self.config.route_cache_max == 0 {
             return;
         }
         if self.upstream_cache.len() >= self.config.route_cache_max {
@@ -2591,6 +2593,13 @@ addr = "127.0.0.1:1080"
         state.should_direct(IpAddr::from([10, 0, 0, 9]), None);
 
         assert!(state.direct_cache.is_empty());
+
+        // 上游缓存同样整体关掉：不是"满了就放弃写入"，而是根本不进写入路径。
+        let up = state.upstreams.find_by_id("test").unwrap();
+        let (client, target) = (IpAddr::from([10, 0, 0, 9]), IpAddr::from([8, 8, 8, 8]));
+        state.cache_upstream(client, target, None, &up);
+        assert!(state.upstream_cache.is_empty());
+        assert!(state.get_cached_upstream(client, target, None).is_none());
     }
 
     /// 上游缓存同样受 route_cache_max 约束。
