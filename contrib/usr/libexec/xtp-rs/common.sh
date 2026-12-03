@@ -193,39 +193,44 @@ ip_rule_pattern() {
     "$1" "$2"
 }
 
+# 下面的 rule/route 操作按地址族参数化，v4/v6 共用同一份正文。
+#
+# 两族之间只有 ip 命令行上的 `-6` 和告警文案里的族名这两处不同，正文（快照、
+# pref 唯一性校验、幂等判断）逐字相同。分开写两份的话，日后改一边漏掉另一边，
+# v4/v6 行为就会漂移。约定：族参数对 IPv4 是空串、对 IPv6 是 -6；族名只进文案。
+#
+# $1: 族参数  其余参数原样交给 ip rule / ip route
+_ip_rule() {
+  local fam="$1"
+  shift
+  if [ -n "$fam" ]; then ip_cmd "$fam" rule "$@"; else ip_cmd rule "$@"; fi
+}
+
+_ip_route() {
+  local fam="$1"
+  shift
+  if [ -n "$fam" ]; then ip_cmd "$fam" route "$@"; else ip_cmd route "$@"; fi
+}
+
 # 取出规范规则的 pref（首列），没有则输出空。
 #
 # 这只用于存在性判断。注意 pref 在 Linux RPDB 里**不是**唯一键：同族同表可以
-# 有多条规则共享同一优先级，所以删除不能只靠它，见 del_ip_rule。
-# $1: fwmark  $2: table id
-ip_rule_pref() {
-  ip_cmd rule show 2>/dev/null \
-    | command grep -E "$(ip_rule_pattern "$1" "$2")" \
+# 有多条规则共享同一优先级，所以删除不能只靠它，见 _del_ip_rule。
+# $1: 族参数  $2: fwmark  $3: table id
+_ip_rule_pref() {
+  _ip_rule "$1" show 2>/dev/null \
+    | command grep -E "$(ip_rule_pattern "$2" "$3")" \
     | head -n 1 | cut -d: -f1
 }
 
-ip6_rule_pref() {
-  ip_cmd -6 rule show 2>/dev/null \
-    | command grep -E "$(ip_rule_pattern "$1" "$2")" \
-    | head -n 1 | cut -d: -f1
+# $1: 族参数  $2: fwmark  $3: table id
+_has_ip_rule() {
+  [ -n "$(_ip_rule_pref "$1" "$2" "$3")" ]
 }
 
-# $1: fwmark  $2: table id
-has_ip_rule() {
-  [ -n "$(ip_rule_pref "$1" "$2")" ]
-}
-
-has_ip6_rule() {
-  [ -n "$(ip6_rule_pref "$1" "$2")" ]
-}
-
-# $1: table id
-has_ip_route() {
-  ip_cmd route show table "$1" 2>/dev/null | command grep -q "local default dev lo"
-}
-
-has_ip6_route() {
-  ip_cmd -6 route show table "$1" 2>/dev/null | command grep -q "local default dev lo"
+# $1: 族参数  $2: table id
+_has_ip_route() {
+  _ip_route "$1" show table "$2" 2>/dev/null | command grep -q "local default dev lo"
 }
 
 # $1: table name
@@ -250,18 +255,19 @@ has_nft_table() {
 # 网络工具重启后故障重演。回退失败则返回非零，由调用方（set -e）中止 setup。
 # 注意已有规则不会被自动迁移——早于本改动建立的规则 proto 仍是 unspec，需先
 # `ip rule del` 再重跑 setup（或重启设备）才会带上新 proto。
-add_ip_rule() {
-  if ! has_ip_rule "$1" "$2"; then
-    local err
-    if err=$(ip_cmd rule add fwmark "$1" table "$2" protocol kernel 2>&1); then
+# $1: 族参数  $2: 族名  $3: fwmark  $4: table id
+_add_ip_rule() {
+  local err
+  if ! _has_ip_rule "$1" "$3" "$4"; then
+    if err=$(_ip_rule "$1" add fwmark "$3" table "$4" protocol kernel 2>&1); then
       return 0
     fi
 
-    printf 'warning: failed to add IPv4 rule with protocol kernel: %s\n' "$err" >&2
+    printf 'warning: failed to add %s rule with protocol kernel: %s\n' "$2" "$err" >&2
 
-    if ip_cmd rule add fwmark "$1" table "$2"; then
-      printf '%s\n' \
-        'warning: IPv4 rule added without protocol kernel; systemd-networkd may remove it' >&2
+    if _ip_rule "$1" add fwmark "$3" table "$4"; then
+      printf 'warning: %s rule added without protocol kernel; systemd-networkd may remove it\n' \
+        "$2" >&2
     else
       return 1
     fi
@@ -279,78 +285,47 @@ add_ip_rule() {
 # fwmark 与 table，让内核再核对一遍它能核对的字段（快照之后若该 pref 被别的
 # 规则顶替，这层核对会挡住）。快照与删除不是原子操作，不对"期间别的进程改
 # 规则"做完整保证。
-del_ip_rule() {
-  _xtp_snap=$(ip_cmd rule show 2>/dev/null)
-  _xtp_line=$(printf '%s\n' "$_xtp_snap" \
-    | command grep -E "$(ip_rule_pattern "$1" "$2")" | head -n 1)
-  [ -n "$_xtp_line" ] || return 0
-  _xtp_pref=${_xtp_line%%:*}
-  _xtp_shared=$(printf '%s\n' "$_xtp_snap" | command grep -c "^${_xtp_pref}:")
-  if [ "$_xtp_shared" -ne 1 ]; then
-    printf 'xtp-rs: warning: %s IPv4 policy rules share pref %s; not deleting (remove the conflicting rule manually)\n' \
-      "$_xtp_shared" "$_xtp_pref" >&2
+# $1: 族参数  $2: 族名  $3: fwmark  $4: table id
+_del_ip_rule() {
+  local snap line pref shared
+  snap=$(_ip_rule "$1" show 2>/dev/null)
+  line=$(printf '%s\n' "$snap" \
+    | command grep -E "$(ip_rule_pattern "$3" "$4")" | head -n 1)
+  [ -n "$line" ] || return 0
+  pref=${line%%:*}
+  shared=$(printf '%s\n' "$snap" | command grep -c "^${pref}:")
+  if [ "$shared" -ne 1 ]; then
+    printf 'xtp-rs: warning: %s %s policy rules share pref %s; not deleting (remove the conflicting rule manually)\n' \
+      "$shared" "$2" "$pref" >&2
     return 0
   fi
-  ip_cmd rule del pref "$_xtp_pref" fwmark "$1" table "$2"
+  _ip_rule "$1" del pref "$pref" fwmark "$3" table "$4"
 }
 
-add_ip_route() {
-  if ! has_ip_route "$1"; then
-    ip_cmd route add local default dev lo table "$1"
+# $1: 族参数  $2: table id
+_add_ip_route() {
+  if ! _has_ip_route "$1" "$2"; then
+    _ip_route "$1" add local default dev lo table "$2"
   fi
 }
 
-del_ip_route() {
-  if has_ip_route "$1"; then
-    ip_cmd route del local default dev lo table "$1"
+_del_ip_route() {
+  if _has_ip_route "$1" "$2"; then
+    _ip_route "$1" del local default dev lo table "$2"
   fi
 }
+
+# $1: fwmark  $2: table id
+add_ip_rule()  { _add_ip_rule "" IPv4 "$1" "$2"; }
+del_ip_rule()  { _del_ip_rule "" IPv4 "$1" "$2"; }
+add_ip_route() { _add_ip_route "" "$1"; }
+del_ip_route() { _del_ip_route "" "$1"; }
 
 # 同 add_ip_rule，IPv6 侧同理（networkd 对 v4/v6 规则一视同仁地清理）
-add_ip6_rule() {
-  if ! has_ip6_rule "$1" "$2"; then
-    local err
-    if err=$(ip_cmd -6 rule add fwmark "$1" table "$2" protocol kernel 2>&1); then
-      return 0
-    fi
-
-    printf 'warning: failed to add IPv6 rule with protocol kernel: %s\n' "$err" >&2
-
-    if ip_cmd -6 rule add fwmark "$1" table "$2"; then
-      printf '%s\n' \
-        'warning: IPv6 rule added without protocol kernel; systemd-networkd may remove it' >&2
-    else
-      return 1
-    fi
-  fi
-}
-
-del_ip6_rule() {
-  _xtp_snap=$(ip_cmd -6 rule show 2>/dev/null)
-  _xtp_line=$(printf '%s\n' "$_xtp_snap" \
-    | command grep -E "$(ip_rule_pattern "$1" "$2")" | head -n 1)
-  [ -n "$_xtp_line" ] || return 0
-  _xtp_pref=${_xtp_line%%:*}
-  _xtp_shared=$(printf '%s\n' "$_xtp_snap" | command grep -c "^${_xtp_pref}:")
-  if [ "$_xtp_shared" -ne 1 ]; then
-    printf 'xtp-rs: warning: %s IPv6 policy rules share pref %s; not deleting (remove the conflicting rule manually)\n' \
-      "$_xtp_shared" "$_xtp_pref" >&2
-    return 0
-  fi
-  ip_cmd -6 rule del pref "$_xtp_pref" fwmark "$1" table "$2"
-}
-
-add_ip6_route() {
-  if ! has_ip6_route "$1"; then
-    ip_cmd -6 route add local default dev lo table "$1"
-  fi
-}
-
-del_ip6_route() {
-  if has_ip6_route "$1"; then
-    ip_cmd -6 route del local default dev lo table "$1"
-  fi
-}
+add_ip6_rule()  { _add_ip_rule -6 IPv6 "$1" "$2"; }
+del_ip6_rule()  { _del_ip_rule -6 IPv6 "$1" "$2"; }
+add_ip6_route() { _add_ip_route -6 "$1"; }
+del_ip6_route() { _del_ip_route -6 "$1"; }
 
 # 加载 nft 规则（备份旧表 → 删旧表 → 从 stdin 读取新规则；失败则回滚旧表）
 # 用法: load_nft_table "$XTP_TABLE_NAME" <<'EOF' ... EOF
