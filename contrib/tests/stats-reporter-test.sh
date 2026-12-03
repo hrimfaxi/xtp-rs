@@ -586,6 +586,26 @@ EOF
     check_eq 'rest_collect_samples: 科学计数法 rtt 可用' 'uplink	1E-7' \
         "$(rest_collect_samples "$TMPDIR_TEST/scinot.json" | awk -F '\t' 'NF { print $2 "\t" $3 }')"
 
+    # 333.0 是 quinn 的 initial_rtt（RFC 9002）：连接还没量到 RTT 时
+    # conn.rtt() 返回的就是这个常量，ShadowQUIC 的 probe 在往返之前取样就会
+    # 拿到它（同时 sent_packets 停在 1）。这种"没测出来"的值不能当测量上报。
+    printf '{"outbounds":[{"tag":"x","quality":{"sq_conn_stats":{"sample_age_ms":10,"uplink":{"current_mtu":1452,"lost_packets":0,"rtt":333.0,"sent_packets":1}}}}]}' \
+        > "$TMPDIR_TEST/placeholder.json"
+    check_eq 'rest_collect_samples: 333.0 且无丢包视为占位值，不产出' '' \
+        "$(rest_collect_samples "$TMPDIR_TEST/placeholder.json")"
+
+    # 同一个 333.0 若确实丢了包，就不是"刚建的连接"，照常上报。
+    printf '{"outbounds":[{"tag":"x","quality":{"sq_conn_stats":{"sample_age_ms":10,"uplink":{"current_mtu":1452,"lost_packets":3,"rtt":333.0,"sent_packets":9}}}}]}' \
+        > "$TMPDIR_TEST/placeholder-loss.json"
+    check_eq 'rest_collect_samples: 333.0 但有丢包照常上报' 'uplink	333.0' \
+        "$(rest_collect_samples "$TMPDIR_TEST/placeholder-loss.json" | awk -F '\t' 'NF { print $2 "\t" $3 }')"
+
+    # 附近的真值不受影响（容差是 332.9~333.1，不能把 334 也吃掉）。
+    printf '{"outbounds":[{"tag":"x","quality":{"sq_conn_stats":{"sample_age_ms":10,"uplink":{"current_mtu":1452,"lost_packets":0,"rtt":334.5,"sent_packets":1}}}}]}' \
+        > "$TMPDIR_TEST/near333.json"
+    check_eq 'rest_collect_samples: 334.5 不是占位值' 'uplink	334.5' \
+        "$(rest_collect_samples "$TMPDIR_TEST/near333.json" | awk -F '\t' 'NF { print $2 "\t" $3 }')"
+
     # 半成品数字要丢掉。
     printf '{"outbounds":[{"tag":"x","quality":{"sq_conn_stats":{"sample_age_ms":10,"uplink":{"current_mtu":1452,"lost_packets":1,"rtt":"1.2.3","sent_packets":2}}}}]}' \
         > "$TMPDIR_TEST/badrtt.json"

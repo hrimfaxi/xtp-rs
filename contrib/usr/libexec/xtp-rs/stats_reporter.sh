@@ -269,6 +269,18 @@ is_age_stale() {
     }'
 }
 
+# 333.0 ms 是 quinn 的 initial_rtt（RFC 9002 的初始 RTT）：连接还没量到任何
+# RTT 采样之前，conn.rtt() 返回的就是这个常量。ShadowQUIC 的 probe 在往返之前
+# 就取 stats，所以刚重建的连接报出来的总是它（同时 sent_packets 停在 1）。
+# 真实测量不会正好落在 333.0 上（实测值都在小数点后十几位抖），因此这个值
+# 不是"很慢"，而是"没测出来"，当垃圾丢掉，别拿它喂评分。
+is_placeholder_rtt() {
+    STATS_NUM="$1" awk 'BEGIN {
+        v = ENVIRON["STATS_NUM"] + 0
+        exit !(v > 332.9 && v < 333.1)
+    }'
+}
+
 # 把字符串转成可嵌进 JSON 字符串字面量的内容（不含两侧引号）。
 # 只转义 JSON 强制要求转义的字符：反斜杠、双引号、0x00-0x1f 控制字符；
 # 其余字节原样保留 —— 多字节 UTF-8 在 JSON 字符串里本来就合法，
@@ -774,6 +786,8 @@ rest_api() {
 #   <tag>\t<link>\t<rtt>\t<lost>\t<sent>\t<mtu>\t<sample_age_ms>
 #
 # 全部字段都已校验成合法数值、tag 不含控制字符，调用方可以直接拼 JSON。
+# rtt 是 333.0 且没丢包的（quinn 的 initial_rtt 占位值）不产出 —— 详见
+# is_placeholder_rtt。
 # 给了 only 就只产出该 tag 的采样（结构校验照做，只是不解析其它出站的字段）。
 # 返回非零表示响应结构与预期不一致（长度对不上、有出站取不出 tag），
 # 本轮放弃上报 —— 宁可少报一轮，也不要把错位的数据报上去，
@@ -875,6 +889,14 @@ rest_collect_samples() {
             # mtu 是 u16 量级，限定范围同时也挡住了会溢出 printf %d 的大数。
             if ! is_uint_range "$mtu" 65535; then
                 dbg "api: tag=$tag link=$link invalid mtu=$mtu, skipped"
+                continue
+            fi
+
+            # rtt 是 333.0（quinn 的 initial_rtt 占位值）又一个包都没丢：这条
+            # 出站此刻的连接是刚建的，拿到的是"还没测出 RTT"，不是测量值。
+            # 报上去只会把评分拉到一个假的中位数。
+            if is_placeholder_rtt "$rtt" && [ "$lost" = 0 ]; then
+                dbg "api: tag=$tag link=$link rtt=$rtt is the 333ms placeholder (no RTT sample yet), skipped"
                 continue
             fi
 
