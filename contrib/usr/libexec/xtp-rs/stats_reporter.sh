@@ -8,6 +8,8 @@
 #   1. GET  /api/v1/outbounds                取出站清单；
 #   2. 对每个 tag 重复：POST .../<tag>/probe → GET /api/v1/outbounds
 #      → 只解析该 tag → 上报。
+#      不能 probe 的 tag（字符集受限）跳过 POST 和这次 GET，用第 1 步那份
+#      响应，并排在最前先报 —— 详见 ordered_tags。
 #
 # 每条都"探完立刻读"，而不是"整批探完再读"。probe 是同步的，失败的必须等满
 # 超时，整批的累计耗时能把读取推后几十秒；而采样随连接一起失效（ShadowQUIC
@@ -899,6 +901,22 @@ tag_url_safe() {
     esac
 }
 
+# 把 tag 排成"先不能 probe 的、后能 probe 的"。不能 probe 的 tag 自己没法刷新
+# 连接，只能吃首次 GET 的采样，晚一步读就可能已过 30 秒空闲断开、整条漏报；
+# 排在最前且不重新取数，它们读到的就是任何 probe 之前那份快照。
+ordered_tags() {
+    printf '%s\n' "$1" | while IFS= read -r t; do
+        if [ -n "$t" ] && ! tag_url_safe "$t"; then
+            printf '%s\n' "$t"
+        fi
+    done
+    printf '%s\n' "$1" | while IFS= read -r t; do
+        if [ -n "$t" ] && tag_url_safe "$t"; then
+            printf '%s\n' "$t"
+        fi
+    done
+}
+
 # 取一次 /api/v1/outbounds 并把响应落到 $JSON_FILE。成功返回 0，失败返回非零
 # 并计入该 pid 的 API 失败计数。
 #
@@ -933,7 +951,8 @@ fetch_outbounds() {
 # 配置里没有（或解析不出）`restful-api:` 段时退出 —— 这个版本只走
 # RESTful API，没有日志回落路径。
 poll_outbounds() {
-    local pids pid config_path rest rc host port secret cfg_name
+    local pids pid config_path rest rc host port secret cfg_name fail_before
+    local raw_tags tags probe_tag
     local samples tag link rtt lost sent mtu age upstream_id loss_rate json_string
 
     pids=$(pgrep -f '[s]hadowquic' 2>/dev/null)
@@ -999,10 +1018,7 @@ poll_outbounds() {
         # 第一遍取数只为拿到出站 tag 清单：probe 要按 tag 逐个发。
         fetch_outbounds "$host" "$port" "$secret" "$pid" || continue
 
-        # 逐条"探一条、取一条、报一条"。probe 是同步的，失败的要等满超时；
-        # 整批探完再统一取数的话，排在前面的出站要等完后面所有 probe，几条
-        # 超时就能把等待推过 ShadowQUIC 的 30 秒空闲超时，采样随之消失。
-        # 逐条交替时 probe 到读之间只隔一次本机 GET（实测 2ms）。
+        # 逐条"探一条、取一条、报一条"，为什么不整批探完再读见文件头。
         #
         # 每个出站都探：采样正是靠 probe 刷新的，冷启动时没有任何采样，走的
         # 也是这条路。probe 失败也照样读一次 —— 旧采样只要还在、还没过
@@ -1029,7 +1045,7 @@ poll_outbounds() {
         # 进 probe 的 URL、又要用来精确匹配采样（" foo " 会被裁成 foo，匹配
         # 不到原 tag，那条出站就漏报了）。
         tags=$(printf '%s\n' "$raw_tags" | sort -u)
-        printf '%s\n' "$tags" | while IFS= read -r probe_tag; do
+        ordered_tags "$tags" | while IFS= read -r probe_tag; do
             [ -n "$probe_tag" ] || continue
 
             if tag_url_safe "$probe_tag"; then
@@ -1039,11 +1055,8 @@ poll_outbounds() {
                     "$PROBE_CLIENT_TIMEOUT" \
                     >/dev/null ||
                     dbg "poll: probe failed tag=$probe_tag (ignored)"
-            else
-                dbg "poll: skip probe for tag=$probe_tag (not URL-path safe)"
+                fetch_outbounds "$host" "$port" "$secret" "$pid" || continue
             fi
-
-            fetch_outbounds "$host" "$port" "$secret" "$pid" || continue
 
             samples=$(rest_collect_samples "$JSON_FILE" "$probe_tag")
             if [ $? -ne 0 ]; then
@@ -1126,9 +1139,13 @@ apply_env_defaults() {
     REFRESH_INTERVAL=$interval
 
     API_TIMEOUT=$(num_or "$API_TIMEOUT" 5 3600)
-    PROBE_TIMEOUT_MS=$(num_or "$PROBE_TIMEOUT_MS" 8000 3600000)
-    # curl 侧超时必须大于 PROBE_TIMEOUT_MS，否则 curl 先放弃、服务端那个超时
-    # 永远到不了。只能在这里算：PROBE_TIMEOUT_MS 刚被回退成合法值。
+    # 上限 58 秒是配合下一行的 curl 侧超时：curl 必须等得比服务端久，而 curl
+    # 侧不值得配成分钟级。超限按默认 8000 回退 —— 不能只夹 curl，那样服务端
+    # 还在等 80 秒，耗时超过 10 秒的 probe 会被 curl 提前断掉、判失败。
+    PROBE_TIMEOUT_MS=$(num_or "$PROBE_TIMEOUT_MS" 8000 58000)
+    # curl 侧超时必须大于 PROBE_TIMEOUT_MS（+2 秒余量），否则 curl 先放弃、
+    # 服务端那个超时永远到不了。只能在这里算：PROBE_TIMEOUT_MS 刚被回退成
+    # 合法值，此时派生出来的值必然 ≤ 60 秒。
     PROBE_CLIENT_TIMEOUT=$((PROBE_TIMEOUT_MS / 1000 + 2))
     MAX_SAMPLE_AGE_MS=$(num_or "$MAX_SAMPLE_AGE_MS" 120000 86400000)
 }

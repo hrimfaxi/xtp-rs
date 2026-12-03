@@ -241,7 +241,7 @@ API 响应由 `jq` 或 `jsonfilter` 解析（脚本不再自己解析 JSON）：
 - API 请求带 `--noproxy '*'`：本机管理接口必须直连，否则环境里配了 `http_proxy` 时请求（连同 Bearer secret）会被送进代理；
 - `sq_conn_stats` 整块为 `null` 时（该出站此刻没有活着的连接，或刚重连还没采过样）连 `sample_age_ms` 一起没有，此时**整条出站跳过**，不按 0 处理（否则过期采样会被当成最新数据反复上报）；过期判断用 `awk` 比较而不是 shell 的 `test` —— 超出整数范围的年龄会让 `test` 报错，而 `if` 里"报错"等于"不过期"；
 - 计数器、`rtt`、`mtu` 逐字段校验，任一字段不可用就跳过该方向：整数字段拒绝前导 0（`printf %d` 会按八进制解析）与超长数字（`lost`/`sent`/`sample_age_ms` 限制在 18 位内、`mtu` 限定 `0..65535`），`rtt` 接受 JSON 科学计数法（`jq` 会印成 `1E-7`）但限定在 `0..10^7 ms`（约 2.7 小时）。位数上限是"拒绝不可信的离谱值"：`shadowquic` 侧是 u64（最多 20 位），真实计数远到不了 18 位，而计数到 double 溢出量级（309 位以上）时 `lost/(sent+1)` 会算出 `-nan` 并被 `printf` 原样拼进报文、得到非法 JSON；算出来的 `loss_rate` 若不是纯十进制数也不发；
-- probe 端点的 tag 直接拼在 URL 路径里，只有 `[A-Za-z0-9._~-]` 的 tag 会被 probe（其它字符不再尝试，避免 URL 语义破坏请求），但不影响该出站的采样上报。probe 的 `POST` 单独传一个 curl 侧超时（`PROBE_TIMEOUT_MS/1000 + 2` 秒），否则它会套用 `API_TIMEOUT`、先于服务端的 probe 超时放弃；
+- probe 端点的 tag 直接拼在 URL 路径里，只有 `[A-Za-z0-9._~-]` 的 tag 会被 probe（其它字符不再尝试，避免 URL 语义破坏请求），但不影响该出站的采样上报：这类 tag 自己刷不新连接，只能吃本轮**首次取数**（任何 probe 之前）的那份采样，所以它们排在最前处理、且不重新取数。probe 的 `POST` 单独传一个 curl 侧超时（`PROBE_TIMEOUT_MS/1000 + 2` 秒，必然大于服务端超时），否则它会套用 `API_TIMEOUT`、先于服务端的 probe 超时放弃；`PROBE_TIMEOUT_MS` 本身超过 58000 时整项回退到 8000（连带 curl 侧回退到 10 秒），不会只夹住 curl 而让服务端还在空等；
 - 取采样只有 `GET /api/v1/outbounds` 一个端点（没有按 tag 取单条的），逐条 probe 时整份响应都要重新解析。为此 `rest_collect_samples` 接受一个可选的 tag 参数：只产出该 tag 的采样，其它出站跳过逐字段取数（结构交叉校验照做）。16 条出站全量解析一次约 267ms（约 178 次 `jsonfilter` 调用），只解析一条约 66ms；
 - `bind-addr` 只接受 `主机:端口` 且主机字符集限定为字母数字与 `.` `_` `-`（IPv6 方括号内为十六进制/冒号/点）、端口最多 5 位：这个值会被直接拼进 URL，放行 `/` `?` `#` `@` 等于让配置文件决定请求打到哪个端点；
 - 配置文件参数是相对路径时（procd 里常见的 `-c tproxy_cn.yaml`），按 `/proc/<PID>/cwd/` 解析，不依赖上报脚本自己的工作目录；
@@ -259,7 +259,7 @@ API 响应由 `jq` 或 `jsonfilter` 解析（脚本不再自己解析 JSON）：
 | `REFRESH_INTERVAL` | `30` | 取数 / 喂流量周期（秒） |
 | `REFRESH_URL` | `http://cp.cloudflare.com/generate_204` | probe 目标，仅支持 `http://`，且需 2xx |
 | `API_TIMEOUT` | `5` | 单个 API 请求超时（秒） |
-| `PROBE_TIMEOUT_MS` | `8000` | 传给 ShadowQUIC probe 端点的超时（毫秒）。冷连接要现做一次 QUIC 握手再走一个 HTTP 往返，实测成功的在 0.23~1.7 秒之间，为抖动留余量。curl 侧另按 `PROBE_TIMEOUT_MS/1000 + 2` 秒收尾，否则 curl 会先放弃、这个超时根本到不了 |
+| `PROBE_TIMEOUT_MS` | `8000` | 传给 ShadowQUIC probe 端点的超时（毫秒）。冷连接要现做一次 QUIC 握手再走一个 HTTP 往返，实测成功的在 0.23~1.7 秒之间，为抖动留余量。curl 侧另按 `PROBE_TIMEOUT_MS/1000 + 2` 秒收尾，否则 curl 会先放弃、这个超时根本到不了。取值上限 58000，超过则整项回退到默认 8000 |
 | `MAX_SAMPLE_AGE_MS` | `120000` | 采样年龄超过该值不再上报，避免隧道空闲时反复推过期数据 |
 
 > [!NOTE]
@@ -267,7 +267,7 @@ API 响应由 `jq` 或 `jsonfilter` 解析（脚本不再自己解析 JSON）：
 >
 > 读到的是**当前可用的采样**，不保证是本次 probe 刚刷新的：`probe` 失败、或 `print_stats` 撞上 10 秒节流时，旧采样只要还在且没过 `MAX_SAMPLE_AGE_MS` 就照样会上报。若 probe 目标不可达且链路上本来没有流量，最终会因拿不到采样而不上报，评分随之按 `quic_stale_secs` 衰减。
 >
-> 相应地，`REFRESH_INTERVAL` 不宜配到 10 秒以下：`print_stats` 自带 10 秒节流，比这更频繁的 probe 不会刷新采样。出站侧配 `keep_alive_interval`（ShadowQUIC 默认 0 = 不保活，取值需小于 30 秒空闲时间）可以让连接不因空闲断开，采样持续可读。
+> 相应地，`REFRESH_INTERVAL` 不宜配到 10 秒以下：`print_stats` 自带 10 秒节流，比这更频繁的 probe 不会刷新采样。它也只是**一轮之间的睡眠时间**，不是上报间隔的保证：一轮是串行的，出站探测超时时整轮会被拉长（16 条出站各等满 10 秒就是 160 秒），期间后面的出站要等前面探完才上报。出站侧配 `keep_alive_interval`（ShadowQUIC 默认 0 = 不保活，取值需小于 30 秒空闲时间）可以让连接不因空闲断开，采样持续可读。
 
 ### 5.2 安装、依赖与上报格式
 

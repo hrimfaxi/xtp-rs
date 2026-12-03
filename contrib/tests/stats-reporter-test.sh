@@ -467,6 +467,23 @@ check_eq '合法 PROBE_TIMEOUT_MS：curl 超时按 +2 秒派生' '3000 5' \
         . "$1" || exit 1
         apply_env_defaults
         printf "%s %s\n" "$PROBE_TIMEOUT_MS" "$PROBE_CLIENT_TIMEOUT"' sh "$REPORTER_SH")"
+# 上限 58000：超了必须把服务端值和 curl 侧超时一起回退，不能只夹 curl ——
+# 那样服务端还等 80 秒，耗时超过 10 秒的 probe 会被 curl 提前断掉。
+check_eq 'PROBE_TIMEOUT_MS 上限：58000 仍生效并派生 60 秒' '58000 60' \
+    "$(PROBE_TIMEOUT_MS=58000 STATS_REPORTER_TEST=1 sh -c '
+        . "$1" || exit 1
+        apply_env_defaults
+        printf "%s %s\n" "$PROBE_TIMEOUT_MS" "$PROBE_CLIENT_TIMEOUT"' sh "$REPORTER_SH")"
+check_eq 'PROBE_TIMEOUT_MS 超上限：服务端与 curl 一起回退' '8000 10' \
+    "$(PROBE_TIMEOUT_MS=58001 STATS_REPORTER_TEST=1 sh -c '
+        . "$1" || exit 1
+        apply_env_defaults
+        printf "%s %s\n" "$PROBE_TIMEOUT_MS" "$PROBE_CLIENT_TIMEOUT"' sh "$REPORTER_SH")"
+check_eq 'PROBE_TIMEOUT_MS 写错单位（80000）：服务端与 curl 一起回退' '8000 10' \
+    "$(PROBE_TIMEOUT_MS=80000 STATS_REPORTER_TEST=1 sh -c '
+        . "$1" || exit 1
+        apply_env_defaults
+        printf "%s %s\n" "$PROBE_TIMEOUT_MS" "$PROBE_CLIENT_TIMEOUT"' sh "$REPORTER_SH")"
 
 # ---------- JSON 取数 ----------
 detect_json_backend
@@ -634,8 +651,8 @@ fi
 # 断言编排本身。三条都是踩过的坑：
 #   1. 每条出站"探完立刻读"，而不是整批探完再读 —— probe 是同步的、失败的要
 #      等满超时，整批的累计耗时能把读取推过 ShadowQUIC 的 30 秒空闲超时；
-#   2. tag 首尾的空白不能被 read 裁掉 —— tag 要用来精确匹配采样，" pad " 被
-#      裁成 pad 就匹配不到，那条出站直接漏报；
+#   2. tag 首尾的空白不能被 read 裁掉 —— tag 要用来精确匹配采样，"zz pad " 被
+#      裁成 "zz pad" 就匹配不到，那条出站直接漏报；
 #   3. 失败计数按"轮"清零 —— 单个 GET 成功不代表这一轮是好的，否则清单 GET
 #      一成功就把采样阶段的失败抹掉，连续失败数永远攒不起来。
 if [ -z "$JSON_BACKEND" ]; then
@@ -649,14 +666,15 @@ restful-api:
   bind-addr: "127.0.0.1:9090"
 EOF
 
-    # 三条出站：普通 tag、首尾带空格的 tag、没有连接采样的 tag。
+    # 三条出站：普通 tag、带空格且排序靠后的 tag（不能 probe，所以要排在
+    # 所有 probe 之前上报）、没有连接采样的 tag。
     cat > "$POLL_DIR/outbounds.json" <<'EOF'
 {"outbounds":[
  {"tag":"p1","quality":{"sq_conn_stats":{
    "sample_age_ms":1000,
    "uplink":{"current_mtu":1452,"lost_packets":1,"rtt":1.5,"sent_packets":2},
    "downlink":{"current_mtu":1400,"lost_packets":0,"rtt":2.5,"sent_packets":3}}}},
- {"tag":" pad ","quality":{"sq_conn_stats":{
+ {"tag":"zz pad ","quality":{"sq_conn_stats":{
    "sample_age_ms":1000,
    "uplink":{"current_mtu":1452,"lost_packets":0,"rtt":3.5,"sent_packets":4},
    "downlink":{"current_mtu":1452,"lost_packets":0,"rtt":4.5,"sent_packets":5}}}},
@@ -673,13 +691,25 @@ EOF
     pgrep() { printf '%s\n' "$$"; }
     is_shadowquic_pid() { return 0; }
     get_config_path() { printf '%s\n' "$POLL_DIR/shadowquic.yaml"; }
-    send_json() { printf '%s\n' "$1" >> "$POLL_SENT"; return 0; }
+    # 上报也写进顺序日志：要断言"不能 probe 的 tag 在首个 probe 之前就上报"。
+    send_json() {
+        printf 'SEND %s\n' "$1" >> "$POLL_ORDER"
+        printf '%s\n' "$1" >> "$POLL_SENT"
+        return 0
+    }
     rest_api() {
-        local n
+        local n tag_part
 
         # 第 7 个参数是 curl 侧超时：probe 必须传，GET 必须不传。
         printf '%s %s timeout=%s\n' "$4" "$5" "${7:-none}" >> "$POLL_ORDER"
-        [ "$4" = "GET" ] || return 0
+        if [ "$4" = "POST" ]; then
+            tag_part=${5#/api/v1/outbounds/}
+            tag_part=${tag_part%/probe}
+            for bad in ${POLL_FAIL_POSTS:-}; do
+                [ "$tag_part" = "$bad" ] && return 1
+            done
+            return 0
+        fi
 
         n=$(cat "$POLL_GET_N" 2>/dev/null)
         case "$n" in ''|*[!0-9]*) n=0 ;; esac
@@ -715,31 +745,53 @@ EOF
 
     check_eq 'poll: 先取清单' 'GET /api/v1/outbounds timeout=none' \
         "$(head -1 "$POLL_ORDER")"
-    check_eq 'poll: 取数次数（1 次清单 + 每条出站 1 次）' '4' \
+    check_eq 'poll: 取数次数（1 次清单 + 每条能 probe 的出站 1 次）' '3' \
         "$(grep -c '^GET ' "$POLL_ORDER")"
     check_eq 'poll: 只探 URL 路径安全的 tag（带空格的跳过）' '2' \
         "$(grep -c '^POST ' "$POLL_ORDER")"
     check_eq 'poll: probe 带独立的 curl 超时（第 7 个参数）' '2' \
         "$(grep -c '^POST .* timeout=10$' "$POLL_ORDER")"
-    check_eq 'poll: GET 不传第 7 个参数（用 API_TIMEOUT）' '4' \
+    check_eq 'poll: GET 不传第 7 个参数（用 API_TIMEOUT）' '3' \
         "$(grep -c '^GET .* timeout=none$' "$POLL_ORDER")"
     awk '/^POST / && (getline nxt) && nxt !~ /^GET / { bad = 1 }
          END { exit bad ? 1 : 0 }' "$POLL_ORDER"
     check_rc 'poll: 每次 probe 之后立刻取一次（不整批探完再读）' zero $?
+    # 不能 probe 的 tag 自己刷不新连接，只能吃首次 GET 的采样：它必须排在
+    # 任何 probe 之前上报，否则前面的 probe 一等就把它的连接拖过 30 秒空闲。
+    awk '/^SEND .*shadowquic_zz pad /{ found = 1 }
+         /^POST /{ exit found ? 0 : 1 }' "$POLL_ORDER"
+    check_rc 'poll: 不能 probe 的 tag 在首个 probe 之前就上报' zero $?
 
     check_eq 'poll: 有采样的两条各报上下行' '4' \
         "$(wc -l < "$POLL_SENT" | tr -d ' ')"
     check_eq 'poll: tag 首尾空白原样保留' '2' \
-        "$(grep -c '"upstream_id":"shadowquic_ pad "' "$POLL_SENT")"
+        "$(grep -c '"upstream_id":"shadowquic_zz pad "' "$POLL_SENT")"
     check_eq 'poll: tag 首尾空白未被裁掉' '0' \
-        "$(grep -c '"upstream_id":"shadowquic_pad"' "$POLL_SENT")"
+        "$(grep -c '"upstream_id":"shadowquic_zz pad"' "$POLL_SENT")"
+
+    # --- probe 失败仍用旧采样上报，且读完这条就报 ---
+    # 采样靠 probe 刷新，但 probe 失败不等于读不到：旧采样只要还在、还没过
+    # MAX_SAMPLE_AGE_MS 就照样得上报。改成"probe 失败就跳过取样"的话，这里
+    # 会掉到 2 条。
+    POLL_FAIL_POSTS=p1
+    poll_round
+    check_eq 'poll: probe 失败仍用旧采样上报' '4' \
+        "$(wc -l < "$POLL_SENT" | tr -d ' ')"
+    # p1 的 probe 之后、下一个 POST（p3）之前，必须正好是"一次 GET + 两条
+    # SEND"。把上报挪到后面某条 probe 之后再发的话，这里只剩 GET。
+    p1_block=$(awk '/^POST .*\/p1\/probe /{ f = 1; next } f && /^POST /{ exit } f' \
+        "$POLL_ORDER")
+    check_eq 'poll: 读完这条立刻上报，不等下一条 probe' 'GET SEND SEND' \
+        "$(printf '%s\n' "$p1_block" | cut -d' ' -f1 | tr '\n' ' ' | sed 's/ $//')"
+    POLL_FAIL_POSTS=
 
     # --- 失败计数按轮清零 ---
-    # 第 2、3 次 GET（两条出站的采样读取）失败、第 4 次成功：一轮结束时计数
-    # 必须还是 2。若某个 GET 一成功就清零，计数会归 0，连续失败永远攒不起来。
-    POLL_FAIL_GETS="2 3"
+    # 只让第 2 次 GET（p1 的采样读取）失败、第 3 次（p3）成功：成功落在失败
+    # 之后，若某个 GET 一成功就清零，这一轮结束时计数会归 0。断言必须是 1，
+    # 才能锁住"轮内成功不抹掉前面的失败"。
+    POLL_FAIL_GETS="2"
     poll_round
-    check_eq 'poll: 清单 GET 成功不清掉采样阶段的失败' '2' \
+    check_eq 'poll: 轮内成功不清掉前面的失败' '1' \
         "$(failure_count "$API_FAIL_FILE")"
 
     POLL_FAIL_GETS=
