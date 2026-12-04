@@ -98,9 +98,17 @@ fn derive_quic_initial_keys(version: u32, dcid: &[u8]) -> Result<QuicInitialKeys
     let mut key = [0u8; 16];
     let mut iv = [0u8; 12];
 
-    hkdf_expand_label(&initial_secret, "quic hp", &[], &mut hp_key)?;
-    hkdf_expand_label(&initial_secret, "quic key", &[], &mut key)?;
-    hkdf_expand_label(&initial_secret, "quic iv", &[], &mut iv)?;
+    // RFC 9369 §5.1：QUIC v2 的包保护与包头保护标签改用 "quicv2 *"，
+    // v1 / draft-29 使用 "quic *"；"client in" 在各版本中不变。
+    let (hp_label, key_label, iv_label) = if version == QUIC_VERSION_V2 {
+        ("quicv2 hp", "quicv2 key", "quicv2 iv")
+    } else {
+        ("quic hp", "quic key", "quic iv")
+    };
+
+    hkdf_expand_label(&initial_secret, hp_label, &[], &mut hp_key)?;
+    hkdf_expand_label(&initial_secret, key_label, &[], &mut key)?;
+    hkdf_expand_label(&initial_secret, iv_label, &[], &mut iv)?;
 
     Ok(QuicInitialKeys { hp_key, key, iv })
 }
@@ -673,5 +681,192 @@ mod tests {
             quic_parse_tls_client_hello_from_crypto(&crypto),
             Err(UdpSniffError::ProtocolNotMatched)
         );
+    }
+
+    // ---- QUIC Initial 端到端加密/解密与 SNI 提取 ----
+
+    fn quic_write_varint(out: &mut Vec<u8>, v: u64) {
+        if v < (1 << 6) {
+            out.push(v as u8);
+        } else if v < (1 << 14) {
+            let b = (v as u16 | 0x4000).to_be_bytes();
+            out.extend_from_slice(&b);
+        } else {
+            let b = (v as u32 | 0x8000_0000).to_be_bytes();
+            out.extend_from_slice(&b);
+        }
+    }
+
+    fn make_client_hello_crypto(host: &str) -> Vec<u8> {
+        let body = crate::sniff::tls_common::tests::client_hello_body(Some(host), false);
+        let mut hs = Vec::with_capacity(4 + body.len());
+        hs.push(0x01); // HandshakeType::ClientHello
+        let len = body.len();
+        hs.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        hs.extend_from_slice(&body);
+        hs
+    }
+
+    const V1_LABELS: (&str, &str, &str) = ("quic hp", "quic key", "quic iv");
+    const V2_LABELS: (&str, &str, &str) = ("quicv2 hp", "quicv2 key", "quicv2 iv");
+
+    /// 独立构造并加密一个 QUIC Initial 报文：由调用方显式指定 HKDF 标签，
+    /// 避免测试侧直接复用 `derive_quic_initial_keys` 而掩盖标签写错的 bug。
+    fn build_encrypted_initial_packet(
+        version: u32,
+        dcid: &[u8],
+        packet_number: u32,
+        crypto_offset: u64,
+        crypto_data: &[u8],
+        labels: (&str, &str, &str),
+    ) -> Vec<u8> {
+        let (hp_label, key_label, iv_label) = labels;
+        let salt = quic_initial_salt(version).expect("supported version");
+        let (_, initial_hk) = Hkdf::<Sha256>::extract(Some(salt), dcid);
+        let mut initial_secret = [0u8; 32];
+        hkdf_expand_label_from_hkdf(&initial_hk, "client in", &[], &mut initial_secret).unwrap();
+
+        let mut hp_key = [0u8; 16];
+        let mut key = [0u8; 16];
+        let mut iv = [0u8; 12];
+        hkdf_expand_label(&initial_secret, hp_label, &[], &mut hp_key).unwrap();
+        hkdf_expand_label(&initial_secret, key_label, &[], &mut key).unwrap();
+        hkdf_expand_label(&initial_secret, iv_label, &[], &mut iv).unwrap();
+
+        // 构造 CRYPTO 帧（type=0x06, offset, length, data）并补齐最小长度以保证
+        // 包头保护 sample（pn_offset + 4..pn_offset + 20）落进密文区间内。
+        let mut plaintext = Vec::new();
+        plaintext.push(0x06);
+        quic_write_varint(&mut plaintext, crypto_offset);
+        quic_write_varint(&mut plaintext, crypto_data.len() as u64);
+        plaintext.extend_from_slice(crypto_data);
+        while plaintext.len() < 16 {
+            plaintext.push(0x00); // PADDING
+        }
+
+        // 用 2 字节包号（pn_len = 2 => 低两位为 0x01）
+        let pn_bytes = (packet_number as u16).to_be_bytes();
+        let pkt_type: u8 = if version == QUIC_VERSION_V2 { 1 } else { 0 };
+        let first_byte = 0xc0 | (pkt_type << 4) | 0x01;
+
+        let mut header = Vec::new();
+        header.push(first_byte);
+        header.extend_from_slice(&version.to_be_bytes());
+        header.push(dcid.len() as u8);
+        header.extend_from_slice(dcid);
+        header.push(0); // SCID len = 0
+        quic_write_varint(&mut header, 0); // token len = 0
+        let protected_len = pn_bytes.len() + plaintext.len() + 16; // pn + payload + AEAD tag
+        quic_write_varint(&mut header, protected_len as u64);
+        let pn_offset = header.len();
+        header.extend_from_slice(&pn_bytes);
+
+        let nonce_bytes = quic_build_nonce(&iv, packet_number as u64);
+        let aead = Aes128Gcm::new_from_slice(&key).unwrap();
+        let nonce = Nonce::try_from(&nonce_bytes[..]).unwrap();
+        let ciphertext = aead
+            .encrypt(
+                &nonce,
+                AeadPayload {
+                    msg: &plaintext,
+                    aad: &header,
+                },
+            )
+            .unwrap();
+
+        let mut packet = header;
+        packet.extend_from_slice(&ciphertext);
+
+        // 应用 AES-128-ECB 包头保护
+        let sample = &packet[pn_offset + 4..pn_offset + 20];
+        let hp_cipher = Aes128::new_from_slice(&hp_key).unwrap();
+        let mut block = Block::<Aes128>::default();
+        block.copy_from_slice(sample);
+        hp_cipher.encrypt_block(&mut block);
+        let mask: &[u8] = block.as_ref();
+
+        packet[0] ^= mask[0] & 0x0f;
+        for i in 0..pn_bytes.len() {
+            packet[pn_offset + i] ^= mask[1 + i];
+        }
+        packet
+    }
+
+    #[test]
+    fn sniff_quic_v1_initial_extracts_sni() {
+        let crypto = make_client_hello_crypto("v1.example.com");
+        let pkt = build_encrypted_initial_packet(
+            QUIC_VERSION_V1,
+            &[0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08],
+            1,
+            0,
+            &crypto,
+            V1_LABELS,
+        );
+
+        let mut reassembly = QuicCryptoReassembly::new();
+        let host = sniff_quic_sni_from_datagram_with_reassembly(&pkt, &mut reassembly).unwrap();
+        assert_eq!(host, "v1.example.com");
+    }
+
+    #[test]
+    fn sniff_quic_v2_initial_extracts_sni() {
+        let crypto = make_client_hello_crypto("v2.example.com");
+        let pkt = build_encrypted_initial_packet(
+            QUIC_VERSION_V2,
+            &[0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08],
+            2,
+            0,
+            &crypto,
+            V2_LABELS,
+        );
+
+        let mut reassembly = QuicCryptoReassembly::new();
+        let host = sniff_quic_sni_from_datagram_with_reassembly(&pkt, &mut reassembly).unwrap();
+        assert_eq!(host, "v2.example.com");
+    }
+
+    #[test]
+    fn sniff_quic_v2_rejects_v1_hkdf_labels() {
+        let crypto = make_client_hello_crypto("bad.example.com");
+        let pkt = build_encrypted_initial_packet(
+            QUIC_VERSION_V2,
+            &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08],
+            3,
+            0,
+            &crypto,
+            V1_LABELS,
+        );
+
+        let mut reassembly = QuicCryptoReassembly::new();
+        assert_eq!(
+            sniff_quic_sni_from_datagram_with_reassembly(&pkt, &mut reassembly),
+            Err(UdpSniffError::ProtocolNotMatched)
+        );
+    }
+
+    #[test]
+    fn sniff_quic_v2_reassembles_split_client_hello() {
+        let crypto = make_client_hello_crypto("split.example.com");
+        let mid = crypto.len() / 2;
+        let dcid = [0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44];
+        let pkt1 =
+            build_encrypted_initial_packet(QUIC_VERSION_V2, &dcid, 1, 0, &crypto[..mid], V2_LABELS);
+        let pkt2 = build_encrypted_initial_packet(
+            QUIC_VERSION_V2,
+            &dcid,
+            2,
+            mid as u64,
+            &crypto[mid..],
+            V2_LABELS,
+        );
+
+        let mut reassembly = QuicCryptoReassembly::new();
+        assert_eq!(
+            sniff_quic_sni_from_datagram_with_reassembly(&pkt1, &mut reassembly),
+            Err(UdpSniffError::InsufficientPrefix)
+        );
+        let host = sniff_quic_sni_from_datagram_with_reassembly(&pkt2, &mut reassembly).unwrap();
+        assert_eq!(host, "split.example.com");
     }
 }
