@@ -1023,6 +1023,7 @@ impl UpstreamSet {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub fn pick(&self) -> Option<Arc<Upstream>> {
         self.pick_from_group("default")
     }

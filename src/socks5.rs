@@ -223,6 +223,11 @@ impl Socks5ReplyError {
     pub fn is_target_level(self) -> bool {
         matches!(self.0, 0x02 | 0x04 | 0x05)
     }
+
+    /// `0x07`（Command not supported）：上游不支持该命令（如仅支持 TCP 的代理拒绝 UDP ASSOCIATE）。
+    pub fn is_command_not_supported(self) -> bool {
+        self.0 == 0x07
+    }
 }
 
 impl std::fmt::Display for Socks5ReplyError {
@@ -372,14 +377,16 @@ pub async fn socks5_udp_associate_for_client(
         bail!("invalid SOCKS5 version in UDP ASSOCIATE reply");
     }
 
-    if head[1] != 0x00 {
-        bail!("SOCKS5 UDP ASSOCIATE failed, reply code {:#x}", head[1]);
-    }
-
     if head[2] != 0x00 {
         bail!(
             "invalid SOCKS5 reserved field in UDP ASSOCIATE reply: {:#x}",
             head[2]
+        );
+    }
+
+    if head[1] != 0x00 {
+        return Err(
+            anyhow::Error::new(Socks5ReplyError(head[1])).context("SOCKS5 UDP ASSOCIATE failed")
         );
     }
 
@@ -883,5 +890,99 @@ mod tests {
         assert!(
             parse_socks5_udp_packet_with_fallback_src(&raw, "0.0.0.0:0".parse().unwrap()).is_err()
         );
+    }
+
+    /// 端到端测试 `socks5_udp_associate_for_client`：服务端返回 `0.0.0.0:<port>` 时
+    /// 应回落到代理自身 IP，并能通过返回的 `udp_socket` 实际收发数据报。
+    #[tokio::test]
+    async fn udp_associate_resolves_unspecified_relay_and_transfers_datagram() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let relay_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_sock.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = [0u8; 2];
+            if sock.read_exact(&mut head).await.is_err() {
+                return;
+            }
+            let mut methods = vec![0u8; head[1] as usize];
+            if sock.read_exact(&mut methods).await.is_err() {
+                return;
+            }
+            let _ = sock.write_all(&[0x05, 0x00]).await;
+
+            // 校验收到的确是 UDP ASSOCIATE（VER=0x05, CMD=0x03, RSV=0x00, ATYP=0x01）
+            let mut req = [0u8; 10];
+            if sock.read_exact(&mut req).await.is_err() {
+                return;
+            }
+            assert_eq!(&req[..4], &[0x05, 0x03, 0x00, 0x01]);
+            let p = relay_addr.port().to_be_bytes();
+            let _ = sock
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, p[0], p[1]])
+                .await;
+            let mut hold = [0u8; 1];
+            let _ = sock.read(&mut hold).await;
+        });
+
+        let assoc = tokio::time::timeout(
+            Duration::from_secs(2),
+            socks5_udp_associate_for_client(proxy_addr, 0, None, true),
+        )
+        .await
+        .expect("UDP ASSOCIATE 超时")
+        .expect("UDP ASSOCIATE 应成功");
+
+        assert_eq!(
+            assoc.relay_addr, relay_addr,
+            "0.0.0.0 回包地址应回落到代理自身 IP"
+        );
+
+        assoc.udp_socket.send(b"hello-relay").await.unwrap();
+        let mut buf = [0u8; 32];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), relay_sock.recv_from(&mut buf))
+            .await
+            .expect("relay 未收到数据包")
+            .unwrap();
+        assert_eq!(&buf[..n], b"hello-relay");
+    }
+
+    #[tokio::test]
+    async fn udp_associate_rejects_nonzero_reply_code() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = [0u8; 2];
+            if sock.read_exact(&mut head).await.is_err() {
+                return;
+            }
+            let mut methods = vec![0u8; head[1] as usize];
+            let _ = sock.read_exact(&mut methods).await;
+            let _ = sock.write_all(&[0x05, 0x00]).await;
+            let mut req = [0u8; 10];
+            let _ = sock.read_exact(&mut req).await;
+            // REP = 0x07 (Command not supported)
+            let _ = sock
+                .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+        });
+
+        let err = socks5_udp_associate_for_client(proxy_addr, 0, None, false)
+            .await
+            .expect_err("非 0 回复码应返回错误");
+        assert!(format!("{err:#}").contains("0x7"), "{err:#}");
     }
 }

@@ -38,6 +38,7 @@ use crate::sniff::udp::{
 };
 use crate::state::AppState;
 use crate::udp::session::{UdpRoutingMode, UdpSession, UdpSessionKey, UdpSessionSpec};
+use crate::udp::{UdpKeyLocks, get_udp_key_lock};
 
 pub(crate) struct PendingReplayBuffer {
     datagrams: Vec<Bytes>,
@@ -486,7 +487,11 @@ pub(crate) async fn handle_new_udp_sniff(
 // 清理过期的 pending sniff：把超时的 pending flush 掉，并释放资源。
 // 由 maybe_reap_pending_udp_sniff 在收包间隙顺带调用（full 模式 100ms 周期）；
 // 对活跃流主要依赖 next-packet 到达时的惰性过期判断。
-pub(crate) async fn reap_pending_udp_sniff(state: Arc<AppState>, pending_sniff: PendingSniffMap) {
+pub(crate) async fn reap_pending_udp_sniff(
+    state: Arc<AppState>,
+    pending_sniff: PendingSniffMap,
+    key_locks: UdpKeyLocks,
+) {
     // 收集过期 keys
     let expired_keys: Vec<UdpSessionKey> = pending_sniff
         .iter()
@@ -499,7 +504,9 @@ pub(crate) async fn reap_pending_udp_sniff(state: Arc<AppState>, pending_sniff: 
         })
         .collect();
 
-    // 批量 remove 并 flush
+    // 逐 key 尝试拿串行锁后再 remove 并 flush：
+    // 与普通收包路径共享同一把 key_lock，避免 reaper 正在 flush/建连时新包并发绕过
+    // pending 表或触发乱序；拿不到锁说明正有包处理任务在运行（它会自行检查过期），跳过即可。
     for key in expired_keys {
         // runtime 已关闭就停止冲刷，剩下的 pending 随 runtime 一起丢弃。
         // 这里靠标志位而不是 abort 外层任务来加速退出：abort 会让
@@ -507,7 +514,17 @@ pub(crate) async fn reap_pending_udp_sniff(state: Arc<AppState>, pending_sniff: 
         if state.runtime.udp.closed.load(Ordering::SeqCst) {
             break;
         }
-        if let Some((_, pending)) = pending_sniff.remove(&key) {
+        let key_lock = get_udp_key_lock(&key_locks, key);
+        let Ok(_key_guard) = key_lock.try_lock() else {
+            trace!(
+                kind = ?key.kind,
+                client = %key.client_addr,
+                target = %key.target_addr,
+                "UDP sniff reap skipped busy key"
+            );
+            continue;
+        };
+        if let Some((_, pending)) = pending_sniff.remove_if(&key, |_, p| p.expired()) {
             debug!(
                 kind = ?pending.spec.key.kind,
                 client = %pending.spec.key.client_addr,
@@ -749,7 +766,86 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn reap_skips_locked_key_and_flushes_unlocked_expired_key() {
+        let cfg: crate::cli::Config = toml::from_str(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+proxy_mode = "bypass"
+
+[[upstream]]
+id = "u1"
+addr = "127.0.0.1:1"
+"#,
+        )
+        .unwrap();
+        let state = Arc::new(AppState::build(cfg, String::new()).await.unwrap());
+
+        let target_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_sock.local_addr().unwrap();
+        let reply_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let listen_addr = reply_sock.local_addr().unwrap();
+
+        let make_spec = |client_port: u16| {
+            let mut spec = UdpSessionSpec::for_port_forward(
+                listen_addr,
+                format!("127.0.0.1:{client_port}").parse().unwrap(),
+                target_addr,
+                reply_sock.clone(),
+            );
+            spec.routing = UdpRoutingMode::Auto;
+            spec
+        };
+
+        let busy_spec = make_spec(41001);
+        let busy_key = busy_spec.key;
+        let mut busy_pending = mk_pending(busy_spec, b"busy-pkt");
+        busy_pending.deadline = Instant::now() - Duration::from_secs(1);
+
+        let idle_spec = make_spec(41002);
+        let idle_key = idle_spec.key;
+        let mut idle_pending = mk_pending(idle_spec, b"idle-pkt");
+        idle_pending.deadline = Instant::now() - Duration::from_secs(1);
+
+        let pending_sniff: PendingSniffMap = Arc::new(DashMap::new());
+        pending_sniff.insert(busy_key, busy_pending);
+        pending_sniff.insert(idle_key, idle_pending);
+
+        let key_locks: UdpKeyLocks = Arc::new(DashMap::new());
+        // 模拟 busy_key 正被某个包处理任务持有串行锁
+        let busy_lock = get_udp_key_lock(&key_locks, busy_key);
+        let _busy_guard = busy_lock.lock().await;
+
+        reap_pending_udp_sniff(state.clone(), pending_sniff.clone(), key_locks.clone()).await;
+
+        // 正在处理中的 key 必须被跳过，留在 pending 表里交由持锁任务自行处理
+        assert!(
+            pending_sniff.contains_key(&busy_key),
+            "busy key should be skipped by reap"
+        );
+        // 空闲的过期 key 应被移除并冲刷到目标
+        assert!(
+            !pending_sniff.contains_key(&idle_key),
+            "idle expired key should be reaped"
+        );
+
+        let mut buf = [0u8; 64];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), target_sock.recv_from(&mut buf))
+            .await
+            .expect("flushed datagram should arrive")
+            .unwrap();
+        assert_eq!(&buf[..n], b"idle-pkt");
+
+        // 冲刷完成后 idle_key 的锁必须已释放
+        let idle_lock = get_udp_key_lock(&key_locks, idle_key);
+        assert!(idle_lock.try_lock().is_ok());
+
+        state.runtime.udp.shutdown(Duration::from_secs(1)).await;
+    }
+
     // NOTE: 同 key 并发安全性由 run_udp_loop / run_udp_port_forward 中的
-    // key_locks 保证；handle_udp_client_payload 在 key_lock 保护下串行执行，
-    // 因此 DashMap 的 remove-mutate-insert 模式不会与同 key 并发更新交错。
+    // key_locks 保证；handle_udp_client_payload 与 reap_pending_udp_sniff 均在
+    // key_lock 保护下串行执行，因此 DashMap 的 remove-mutate-insert 模式不会与
+    // 同 key 并发更新或后台超时冲刷交错。
 }

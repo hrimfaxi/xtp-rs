@@ -3,10 +3,10 @@ mod pending;
 mod session;
 mod tproxy;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use dashmap::DashMap;
 use portable_atomic::AtomicU64;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +25,7 @@ pub(crate) use session::{
 
 use crate::cli::QuicSniffMode;
 use crate::socket_factory::create_direct_udp_socket;
-use crate::socks5::{Socks5UdpAssoc, socks5_udp_associate_for_client};
+use crate::socks5::{Socks5ReplyError, Socks5UdpAssoc, socks5_udp_associate_for_client};
 use crate::state::AppState;
 use crate::udp::fake::FakeUdpManager;
 use crate::udp::pending::{PendingSniffMap, handle_udp_client_payload, reap_pending_udp_sniff};
@@ -37,10 +37,10 @@ use crate::util::{
 use std::time::Instant;
 
 // 每个 UdpSessionKey 的串行锁：空 Mutex 只用于互斥，不存数据。
-type UdpKeyLock = Arc<tokio::sync::Mutex<()>>;
+pub(crate) type UdpKeyLock = Arc<tokio::sync::Mutex<()>>;
 
 // 当前 UDP loop 的 key_lock 表。DashMap 分片锁，减少高并发下的竞争。
-type UdpKeyLocks = Arc<DashMap<UdpSessionKey, UdpKeyLock>>;
+pub(crate) type UdpKeyLocks = Arc<DashMap<UdpSessionKey, UdpKeyLock>>;
 
 /// 会话数到上限。调用方据此把"拒绝新 key"降级为 debug，避免限流时刷屏：
 /// 这属于过载，不是配置或上游故障。
@@ -107,6 +107,9 @@ impl UdpRuntime {
                 }
                 Some(UdpSessionEntry::Creating(notify)) => {
                     let notify = notify.clone();
+                    // 必须在释放 sessions 锁之前构造 Notified：Tokio 的 notify_waiters()
+                    // 递增内部广播代计数，notified() 在构造时即记录快照，因此放锁后哪怕在
+                    // 首次 poll 之前发生 notify_waiters() 也不会丢失唤醒（无需 enable()）。
                     let notified = notify.notified();
                     drop(sessions);
 
@@ -426,42 +429,106 @@ impl UdpSession {
     }
 }
 
+/// 在指定分组内尝试建立 SOCKS5 UDP ASSOCIATE：失败时惩罚该上游并在同组内换下一条，
+/// 全组失败后回退到 `default` 分组（跳过已经失败过的共享上游），与 TCP 选路保持一致。
 async fn connect_socks5_udp(state: &AppState, spec: &UdpSessionSpec) -> Result<Socks5UdpAssoc> {
     let key = spec.key;
-    let group = state.lookup_upstream_group(
+    let mut group = state.lookup_upstream_group(
         key.client_addr.ip(),
         key.target_addr.ip(),
         spec.sniffed_host.as_deref(),
     );
-    let up = state
-        .upstreams
-        .pick_from_group(group)
-        .or_else(|| state.upstreams.pick())
-        .ok_or_else(|| anyhow!("no upstream available for group '{}'", group))?;
-    debug!(
-        upstream_id = %up.id,
-        upstream_alias = %up.alias_label(),
-        upstream_addr = %up.addr,
-        score = up.score(),
-        kind = ?key.kind,
-        client = %key.client_addr,
-        target = %key.target_addr,
-        sniffed_host = ?spec.sniffed_host,
-        "selected upstream for UDP"
-    );
+    let mut failed: HashSet<String> = HashSet::new();
 
-    let assoc = tokio::time::timeout(
-        std::time::Duration::from_secs(state.config.connect_timeout_secs),
-        socks5_udp_associate_for_client(
-            up.addr,
-            state.config.fwmark,
-            state.socks5_credentials(),
-            state.config.tcp_nodelay,
-        ),
-    )
-    .await
-    .map_err(|_| anyhow!("SOCKS5 UDP ASSOCIATE timeout"))??;
-    Ok(assoc)
+    loop {
+        let up = if failed.is_empty() {
+            state.upstreams.pick_from_group(group)
+        } else {
+            state
+                .upstreams
+                .pick_excluding_many_from_group(group, &failed)
+        };
+
+        let up = match up {
+            Some(u) => u,
+            None => {
+                if group == "default" {
+                    bail!("all upstreams in default group failed for UDP");
+                }
+                warn!(
+                    group = %group,
+                    kind = ?key.kind,
+                    client = %key.client_addr,
+                    target = %key.target_addr,
+                    "all upstreams in group failed for UDP, fallback to default"
+                );
+                group = "default";
+                continue;
+            }
+        };
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(state.config.connect_timeout_secs),
+            socks5_udp_associate_for_client(
+                up.addr,
+                state.config.fwmark,
+                state.socks5_credentials(),
+                state.config.tcp_nodelay,
+            ),
+        )
+        .await
+        .map_err(|_| anyhow!("SOCKS5 UDP ASSOCIATE timeout"))
+        .and_then(|r| r);
+
+        match result {
+            Ok(assoc) => {
+                debug!(
+                    upstream_id = %up.id,
+                    upstream_alias = %up.alias_label(),
+                    upstream_addr = %up.addr,
+                    score = up.score(),
+                    group = %group,
+                    kind = ?key.kind,
+                    client = %key.client_addr,
+                    target = %key.target_addr,
+                    sniffed_host = ?spec.sniffed_host,
+                    "selected upstream for UDP"
+                );
+                return Ok(assoc);
+            }
+            Err(e) => {
+                let udp_unsupported = e
+                    .downcast_ref::<Socks5ReplyError>()
+                    .is_some_and(|r| r.is_command_not_supported());
+                if udp_unsupported {
+                    // 0x07（Command not supported）仅说明该上游未开启 UDP ASSOCIATE，
+                    // 其 TCP CONNECT 仍可正常工作；只在本次 UDP 尝试中排除，不触发共享冷却。
+                    debug!(
+                        upstream_id = %up.id,
+                        upstream_alias = %up.alias_label(),
+                        group = %group,
+                        kind = ?key.kind,
+                        client = %key.client_addr,
+                        target = %key.target_addr,
+                        "UDP upstream does not support UDP ASSOCIATE (0x07), skipping without shared penalty"
+                    );
+                } else {
+                    warn!(
+                        upstream_id = %up.id,
+                        upstream_alias = %up.alias_label(),
+                        group = %group,
+                        kind = ?key.kind,
+                        client = %key.client_addr,
+                        target = %key.target_addr,
+                        error = format!("{:#}", e),
+                        "UDP upstream associate failed"
+                    );
+                    up.penalize();
+                }
+                failed.insert(up.id.clone());
+            }
+        }
+    }
 }
 
 async fn create_udp_session(state: Arc<AppState>, spec: UdpSessionSpec) -> Result<Arc<UdpSession>> {
@@ -798,7 +865,7 @@ pub async fn run_udp_gc_loop(state: Arc<AppState>, cancel: CancellationToken) {
 // 如果该 key 之前没有锁，就新建一个插入全局表并返回；
 // 如果已有，直接返回已有的。这样同一个 key 的所有 UDP 包
 // 共享同一把 Mutex，自然串行。
-fn get_udp_key_lock(key_locks: &UdpKeyLocks, key: UdpSessionKey) -> UdpKeyLock {
+pub(crate) fn get_udp_key_lock(key_locks: &UdpKeyLocks, key: UdpSessionKey) -> UdpKeyLock {
     key_locks
         .entry(key)
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -851,6 +918,7 @@ async fn maybe_reap_pending_udp_sniff(
             *reap_task = Some(tokio::spawn(reap_pending_udp_sniff(
                 state.clone(),
                 pending_sniff.clone(),
+                key_locks.clone(),
             )));
         }
     }
@@ -928,6 +996,28 @@ pub async fn run_udp_loop(
     Ok(())
 }
 
+/// `recv_from` 返回的错误是否属于「单个报文/瞬态错误」，可以立刻重试。
+///
+/// 端口转发监听一旦退出就不会自己回来，因此不能用 `?` 把整条监听打死。
+/// 瞬态错误立刻重试；资源耗尽或致命错误（`ENOBUFS`/`ENOMEM`/`EBADF` 等）
+/// 短暂退避，避免持续错误把一个核打满并刷爆日志。
+fn udp_recv_retry_immediately(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(
+            libc::EINTR
+                | libc::EMSGSIZE
+                | libc::ECONNRESET
+                | libc::ECONNREFUSED
+                | libc::EHOSTUNREACH
+                | libc::ENETUNREACH
+                | libc::EHOSTDOWN
+                | libc::ENETDOWN
+                | libc::EPROTO
+        )
+    )
+}
+
 pub async fn run_udp_port_forward(
     listen_sock: Arc<UdpSocket>,
     listen_addr: SocketAddr,
@@ -961,7 +1051,39 @@ pub async fn run_udp_port_forward(
                 break;
             }
             res = listen_sock.recv_from(&mut buf) => {
-                res?
+                match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if udp_recv_retry_immediately(&e) {
+                            warn!(
+                                listen_addr = %listen_addr,
+                                remote = %remote,
+                                error = format!("{:#}", e),
+                                "port-forward UDP recv_from failed, retrying"
+                            );
+                        } else {
+                            warn!(
+                                listen_addr = %listen_addr,
+                                remote = %remote,
+                                error = format!("{:#}", e),
+                                "port-forward UDP recv_from failed, backing off"
+                            );
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    info!(
+                                        listen_addr = %listen_addr,
+                                        remote = %remote,
+                                        "port-forward UDP shutting down"
+                                    );
+                                    break;
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                            }
+                        }
+                        continue;
+                    }
+                }
             }
         };
 
@@ -1151,6 +1273,87 @@ addr = "127.0.0.1:1080"
         assert_eq!(runtime.sessions.lock().await.len(), UDP_MAX_SESSIONS);
     }
 
+    /// 验证 `get_or_create_udp_session` 命中 `Creating` 时先挂起等待，
+    /// 随后创建方写入 `Ready` 并 `notify_waiters()` 后真正触发等待者的 Waker 并拿到会话
+    /// （覆盖"首次轮询挂起后唤醒"路径）。
+    #[tokio::test]
+    async fn creating_waiter_receives_ready_session_after_notify_waiters() {
+        struct CountingWaker(std::sync::atomic::AtomicUsize);
+        impl std::task::Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let state = Arc::new(crate::state::AppState::for_test(
+            r#"
+listen = "127.0.0.1:10810"
+
+[[upstream]]
+id = "test"
+addr = "127.0.0.1:1080"
+"#,
+        ));
+        let dummy_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let spec = UdpSessionSpec::for_tproxy(
+            "127.0.0.1:3000".parse().unwrap(),
+            "8.8.8.8:53".parse().unwrap(),
+        );
+        let runtime = Arc::new(UdpRuntime::new(Duration::from_secs(120)));
+        let creating_notify = Arc::new(tokio::sync::Notify::new());
+        let ready = Arc::new(UdpSession {
+            session_id: 42,
+            spec: spec.clone(),
+            outbound: UdpOutbound::Direct {
+                socket: Arc::clone(&dummy_sock),
+            },
+            last_seen_secs: AtomicU64::new(now_secs()),
+            cancel: CancellationToken::new(),
+            recv_task: Mutex::new(None),
+        });
+
+        {
+            let mut sessions = runtime.sessions.lock().await;
+            sessions.insert(
+                spec.key,
+                UdpSessionEntry::Creating(Arc::clone(&creating_notify)),
+            );
+        }
+
+        // 用带计数的 Waker 手动 poll 一次 future，确认其已进入 Creating 分支并挂起
+        let fut = runtime.get_or_create_udp_session(state, spec.clone());
+        tokio::pin!(fut);
+        let counter = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&counter));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(
+            std::future::Future::poll(fut.as_mut(), &mut cx).is_pending(),
+            "命中 Creating 时 future 必须先处于 Pending"
+        );
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+
+        {
+            let mut sessions = runtime.sessions.lock().await;
+            sessions.insert(spec.key, UdpSessionEntry::Ready(Arc::clone(&ready)));
+            creating_notify.notify_waiters();
+        }
+
+        // 广播后、再次 poll 前，等待者的 Waker 必须已被调用（证明生产任务会被调度唤醒）
+        assert!(
+            counter.0.load(Ordering::SeqCst) >= 1,
+            "notify_waiters() 必须唤醒已挂起的等待者"
+        );
+
+        let got = tokio::time::timeout(Duration::from_secs(2), fut)
+            .await
+            .expect("等待 Creating 的 future 应被及时唤醒")
+            .expect("应拿到已就绪的会话");
+        assert_eq!(got.session_id, 42);
+    }
+
     #[test]
     fn same_key_returns_same_lock() {
         let key_locks: UdpKeyLocks = Arc::new(DashMap::new());
@@ -1220,5 +1423,169 @@ addr = "127.0.0.1:1080"
 
         // strong_count == 1 的空闲 lock 应被清除
         assert!(!key_locks.contains_key(&key));
+    }
+
+    #[test]
+    fn udp_recv_error_is_classified_transient_or_persistent() {
+        let io = |code| std::io::Error::from_raw_os_error(code);
+
+        for code in [
+            libc::EINTR,
+            libc::EMSGSIZE,
+            libc::ECONNRESET,
+            libc::ECONNREFUSED,
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::EHOSTDOWN,
+            libc::ENETDOWN,
+            libc::EPROTO,
+        ] {
+            assert!(
+                udp_recv_retry_immediately(&io(code)),
+                "errno {code} should retry immediately"
+            );
+        }
+
+        for code in [libc::ENOBUFS, libc::ENOMEM, libc::EBADF, libc::EINVAL] {
+            assert!(
+                !udp_recv_retry_immediately(&io(code)),
+                "errno {code} should back off"
+            );
+        }
+    }
+
+    /// 假 SOCKS5 UDP ASSOCIATE 服务端：完成无认证握手，收到 UDP ASSOCIATE 后
+    /// 返回指定状态码；成功时回 `0.0.0.0:<relay_port>` 并保持控制连接存活。
+    async fn spawn_fake_socks5_udp_server(reply_code: u8) -> (SocketAddr, SocketAddr) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let relay_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_sock.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let _keep_relay = relay_sock;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let port = relay_addr.port();
+                tokio::spawn(async move {
+                    let mut head = [0u8; 2];
+                    if sock.read_exact(&mut head).await.is_err() {
+                        return;
+                    }
+                    let mut methods = vec![0u8; head[1] as usize];
+                    if sock.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    if sock.write_all(&[0x05, 0x00]).await.is_err() {
+                        return;
+                    }
+                    // VER CMD RSV ATYP(0x01) ADDR(4) PORT(2)
+                    let mut req = [0u8; 10];
+                    if sock.read_exact(&mut req).await.is_err() {
+                        return;
+                    }
+                    let p = port.to_be_bytes();
+                    let resp = [0x05, reply_code, 0x00, 0x01, 0, 0, 0, 0, p[0], p[1]];
+                    let _ = sock.write_all(&resp).await;
+                    if reply_code == 0x00 {
+                        // 按 RFC 1928 保持控制连接打开，直到客户端关闭
+                        let mut hold = [0u8; 1];
+                        let _ = sock.read(&mut hold).await;
+                    }
+                });
+            }
+        });
+
+        (proxy_addr, relay_addr)
+    }
+
+    #[tokio::test]
+    async fn connect_socks5_udp_fails_over_and_penalizes_dead_upstream() {
+        let (bad_proxy, _) = spawn_fake_socks5_udp_server(0x01).await;
+        let (good_proxy, good_relay) = spawn_fake_socks5_udp_server(0x00).await;
+
+        let config = format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+
+[upstream_group_strategy]
+default = "rr"
+
+[[upstream]]
+id = "bad"
+addr = "{bad_proxy}"
+
+[[upstream]]
+id = "good"
+addr = "{good_proxy}"
+"#
+        );
+        let state = AppState::for_test(&config);
+        let spec = UdpSessionSpec::for_tproxy(
+            "127.0.0.1:4000".parse().unwrap(),
+            "8.8.8.8:53".parse().unwrap(),
+        );
+
+        let assoc = connect_socks5_udp(&state, &spec)
+            .await
+            .expect("主上游失败后应自动切换到同组健康上游");
+        assert_eq!(assoc.relay_addr, good_relay);
+        assert!(
+            state.upstreams.find_by_id("bad").unwrap().is_penalized(),
+            "UDP ASSOCIATE 失败的上游应被打入冷却"
+        );
+        assert!(
+            !state.upstreams.find_by_id("good").unwrap().is_penalized(),
+            "健康上游不应被冷却"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_socks5_udp_falls_back_to_default_group() {
+        let (bad_special, _) = spawn_fake_socks5_udp_server(0x07).await;
+        let (good_default, good_relay) = spawn_fake_socks5_udp_server(0x00).await;
+
+        let toml_str = format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+
+[client_routes]
+"127.0.0.1" = "special"
+
+[[upstream]]
+id = "special_bad"
+addr = "{bad_special}"
+groups = ["special"]
+
+[[upstream]]
+id = "default_good"
+addr = "{good_default}"
+groups = ["default"]
+"#
+        );
+        let cfg: crate::cli::Config = toml::from_str(&toml_str).unwrap();
+        let state = AppState::build(cfg, String::new()).await.unwrap();
+        let special_up = state.upstreams.find_by_id("special_bad").unwrap();
+        special_up.update_uplink_score(Some(900));
+        let score_before = special_up.score();
+        let spec = UdpSessionSpec::for_tproxy(
+            "127.0.0.1:4001".parse().unwrap(),
+            "8.8.8.8:53".parse().unwrap(),
+        );
+
+        let assoc = connect_socks5_udp(&state, &spec)
+            .await
+            .expect("指定分组不支持 UDP 时应回退到 default 分组");
+        assert_eq!(assoc.relay_addr, good_relay);
+        // 0x07（Command not supported）只代表该上游不支持 UDP，不得拖低共享评分或触发冷却
+        assert!(
+            !special_up.is_penalized(),
+            "0x07 不应把可正常提供 TCP 的上游打入共享冷却"
+        );
+        assert_eq!(special_up.score(), score_before);
     }
 }

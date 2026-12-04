@@ -158,11 +158,6 @@ impl UdpSession {
                     Socks5UdpTarget::Ip(key.target_addr)
                 };
 
-                let socks_target_log = match &target {
-                    Socks5UdpTarget::Ip(addr) => format!("ip:{addr}"),
-                    Socks5UdpTarget::Domain { host, port } => format!("domain:{host}:{port}"),
-                };
-
                 let pkt = match build_socks5_udp_packet(target, payload) {
                     Ok(pkt) => pkt,
                     Err(e) => {
@@ -178,16 +173,23 @@ impl UdpSession {
                     }
                 };
 
-                trace!(
-                    kind = ?key.kind,
-                    client = %key.client_addr,
-                    target = %key.target_addr,
-                    socks_target = %socks_target_log,
-                    payload_len = payload.len(),
-                    pkt_len = pkt.len(),
-                    relay = %assoc.relay_addr,
-                    "UDP SOCKS5 send"
-                );
+                // 仅在启用 TRACE 时格式化目标标签，避免每个出站 UDP 包都在热路径做堆分配
+                if tracing::enabled!(tracing::Level::TRACE) {
+                    let socks_target_log = match self.spec.sniffed_host.as_deref() {
+                        Some(host) => format!("domain:{host}:{}", key.target_addr.port()),
+                        None => format!("ip:{}", key.target_addr),
+                    };
+                    trace!(
+                        kind = ?key.kind,
+                        client = %key.client_addr,
+                        target = %key.target_addr,
+                        socks_target = %socks_target_log,
+                        payload_len = payload.len(),
+                        pkt_len = pkt.len(),
+                        relay = %assoc.relay_addr,
+                        "UDP SOCKS5 send"
+                    );
+                }
 
                 match assoc.udp_socket.send(&pkt).await {
                     Ok(sent) => Ok(sent),
