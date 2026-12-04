@@ -5,3 +5,9 @@ tags
 my-mailmap
 session-*.md
 to_llm_sh.sh
+
+# 本机交叉编译/部署参数：SDK 缓存与目标路由器，都不入库
+.sdk-*.conf
+.deploy.conf
+# 里面写着本机路由器清单
+/send_aarch64.sh

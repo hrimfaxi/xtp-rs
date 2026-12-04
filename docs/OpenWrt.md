@@ -30,15 +30,25 @@ opkg install xtp-rs
 
 ## 二、交叉编译
 
-目标平台通常为 `mipsel-unknown-linux-musl`（MT7621 等）或 `aarch64-unknown-linux-musl`（Filogic 等）。项目根目录提供了一组基于 OpenWrt SDK toolchain 的脚本：
+目标平台通常为 `mipsel-unknown-linux-musl`（MT7621 等）或 `aarch64-unknown-linux-musl`（Filogic 等）。项目根目录提供了一组脚本，内部共用 `openwrt-build.sh`：
 
 | 脚本 | 目标 |
 |------|------|
-| `openwrt-aarch64.sh` | `aarch64-unknown-linux-musl` |
-| `openwrt-x86_64.sh` | `x86_64-unknown-linux-musl` |
+| `openwrt-aarch64.sh` | `aarch64-unknown-linux-musl`（OpenWrt SDK toolchain） |
+| `openwrt-x86_64.sh` | `x86_64-unknown-linux-musl`（OpenWrt SDK toolchain） |
 | `openwrt-ramips.sh` | `mipsel-unknown-linux-musl`（需 `cross` + nightly，`-Z build-std`） |
 
-使用前需先下载对应的 OpenWrt SDK，并修改脚本顶部的 `TOOLCHAIN` 路径指向 SDK 的 `staging_dir/toolchain-*/bin`。脚本会设置 `CC_/CXX_/AR_/CARGO_TARGET_*_LINKER` 环境变量后执行 `cargo build --release --target ...`，部分脚本还会 strip 与 upx 压缩。
+脚本依赖 [gum](https://github.com/charmbracelet/gum) 做交互选择，没装会直接报错退出。SDK 会自动在 `$SDK_ROOT`（默认 `~/temp`）下寻找 `openwrt-sdk-*`，按 `staging_dir/toolchain-*` 的目录名判断架构：只有一个候选时直接用，有多个时用 gum 选，结果缓存在 `.sdk-<arch>.conf`；`./openwrt-aarch64.sh select` 可重选。也可用 `OPENWRT_SDK=<路径>` 直接指定。确认无误后设置 `CC_/CXX_/AR_/CARGO_TARGET_*_LINKER` 执行 `cargo build --release --target ...`，再 strip 与 upx 压缩（都在 cargo 产物的副本 `xtp-rs.deploy` 上做，失败即报错，不会把一个没处理的二进制推上设备）。
+
+编译完会部署到一台路由器：目标取自 命令行参数 > `.deploy.conf` 的 `TARGET_<arch>`（按架构分开记，换架构编译不会推到别的设备）> gum 提示（名单来自 `ROUTERS`，未配置时用 `~/.ssh/config` 的 Host 别名，输入即过滤，相当于用该名单做补全，选中后还要确认一次）。确认过的会写回 `.deploy.conf`，之后不再问；**Esc 或拒绝确认则只编译不部署**（确认框默认落在"只编译"，直接回车不会部署）。注意两者的区别：SDK 选不出来就没法编译（脚本退出，可用 `OPENWRT_SDK=` 指定），目标没选只是不部署。`./openwrt-aarch64.sh select` 会把 SDK 与目标都重问一遍。
+
+```sh
+./openwrt-aarch64.sh              # 先选 SDK（多候选时）与目标并确认，再编译并部署
+./openwrt-aarch64.sh myrouter     # 编译并部署到 myrouter
+./openwrt-aarch64.sh select       # 重选 SDK 与目标路由器
+```
+
+部署只会更新二进制（`/usr/bin/xtp-rs`）和 `contrib/usr/libexec/xtp-rs/` 下的运维脚本，**不动 `/etc/xtp-rs/config.toml`**：配置与该机网卡、防火墙绑定，需要时自己改。`.deploy.conf`（不入库，字段见 [.deploy.conf.example](../.deploy.conf.example)）里可固定 `TARGET_<arch>`，也可以写 `SDK_ROOT` 指定候选目录（环境变量优先）。按架构固定某个 SDK 由 `.sdk-<arch>.conf` 负责；临时指定单个 SDK 用 `OPENWRT_SDK=<路径>`，它只从环境变量读。
 
 也可直接使用 `cross`（见 `Cross.toml`）：
 

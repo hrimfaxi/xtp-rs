@@ -1,24 +1,6 @@
-#!/bin/bash
-
-set -euo pipefail
-
-export PATH=$PATH:~/.cargo/bin
-
-cross +nightly build \
-  --target mipsel-unknown-linux-musl \
-  -Z build-std=std,panic_abort \
-  --release
-
-BIN=target/mipsel-unknown-linux-musl/release/xtp-rs
-
-# upx 压缩（需要本地安装 upx）
-if command -v upx &>/dev/null; then
-  upx -3 $BIN
-  echo "UPX compression done"
-else
-  echo "upx not found, skipping compression"
-fi
-
-TARGET=${1:-zengl}
-rsync -avrPzz $BIN $TARGET:/usr/bin/
-ssh $TARGET service xtp-rs restart
+#!/bin/sh
+# 编译并部署 ramips（mipsel/24kc）版本，走 cross；参数与用法见 openwrt-build.sh
+#   ./openwrt-ramips.sh            没配目标路由器时用 gum 选
+#   ./openwrt-ramips.sh <路由器>   指定这一次的目标
+#   ./openwrt-ramips.sh select     重选目标路由器（ramips 不走 SDK）
+exec "$(cd "$(dirname "$0")" && pwd)/openwrt-build.sh" ramips "$@"

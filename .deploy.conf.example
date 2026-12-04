@@ -1,0 +1,21 @@
+# 本机部署参数样例。复制成 .deploy.conf 后按实际机器填，.deploy.conf 不入库。
+#
+#   cp .deploy.conf.example .deploy.conf
+#
+# 全部字段都可省略；省略后按下面注释里的默认值走。
+
+# 目标路由器，就是 ssh 里能直接用的名字。按架构分开记，换架构编译不会推到别的设备：
+# 留空则用 gum 提示——输入即过滤（名单优先取下面的 ROUTERS，未配置则用 ~/.ssh/config
+# 的全部 Host 别名），选中后还要确认一次；Esc 或拒绝确认就只编译、不部署。
+# 确认过的会写回本文件，之后不再问。想换：改对应那一行，或 ./openwrt-aarch64.sh select。
+# TARGET_aarch64=router-a
+# TARGET_x86_64=router-b
+# TARGET_ramips=router-c
+
+# gum 选择目标时给的候选列表（空格分隔）。留空则用 ssh 配置里的 Host 别名。
+# ROUTERS="router-a router-b router-c"
+
+# SDK 候选目录。不写则用环境变量 SDK_ROOT，再没有就用 ~/temp。
+# 环境变量优先于这里。按架构固定某个 SDK 不写在这里——.sdk-<arch>.conf 已经各记各的；
+# 临时指定单个 SDK 用 OPENWRT_SDK=<路径> ./openwrt-xxx.sh（只认环境变量）。
+# SDK_ROOT=$HOME/temp

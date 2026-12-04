@@ -51,7 +51,9 @@ cargo test <test_name>
 
 ## 交叉编译
 
-目标：`mipsel-unknown-linux-musl`（OpenWrt 路由器）。见 `Cross.toml` 和 `.cargo/config.toml`。
+三个入口脚本（`openwrt-aarch64.sh` / `openwrt-x86_64.sh` / `openwrt-ramips.sh`）都转发到 `openwrt-build.sh`：SDK 架构靠 `staging_dir/toolchain-*` 目录名判定，多候选时用 `gum` 选并缓存到 `.sdk-<arch>.conf`。`gum` 是硬依赖（缺了直接报错，不降级）。部署目标取自不入库的 `.deploy.conf`（字段见 `.deploy.conf.example`），按架构分开记（`TARGET_<arch>`），不要把具体机器名写进仓库；目标没选就只编译不部署，SDK 选不出来则不编译直接退出。部署只替换二进制与 `contrib/usr/libexec/xtp-rs/*.sh`，不碰路由器上的 `config.toml`。
+
+ramips 走 `cross`（`Cross.toml`），因为 mipsel 的 std 没有 rustup 预编译版本，必须 `-Z build-std`：
 ```bash
 cross build --release --target mipsel-unknown-linux-musl
 ```
@@ -76,6 +78,7 @@ cross build --release --target mipsel-unknown-linux-musl
 - UDP 使用 `BytesMut::split_to().freeze()` 零拷贝传递载荷给 spawn 的 task。
 - `TaskGuard`（`util.rs`）管理 spawn task 的生命周期和优雅退出。
 - `contrib/usr/libexec/xtp-rs/update-chnroute.sh` 里的 awk 程序受 `contrib/tests/awk-parity-check.sh` 约束：改动后必须跑一次。原因是各实现的 awk 行为不等价——Ubuntu 22.04 的 mawk 对嵌套区间量词 `{n,m}` 的处理与 gawk / OpenWrt busybox awk 不同，曾导致 IPv6 列表整族更新失败。因此该脚本的 IPv6 字面量校验（`ip6_ok` / `ip6_groups`）不使用依赖实现差异的正则与区间量词，只用 `index/substr/length` 等 POSIX 语义一致的构造；程序其余部分的 `sub()` / `split()` 单字符正则保持不变，同样由该测试的语料覆盖。
+- `openwrt-build.sh` 的部署分支受 `contrib/tests/openwrt-build-test.sh` 约束：改动后必须跑一次（`sh contrib/tests/openwrt-build-test.sh`）。它用假 `gum`/`cross`/`rsync`/`ssh` 跑真实的 `openwrt-ramips.sh` 与 `openwrt-x86_64.sh` 入口，锁住「确认框默认落在只编译」「没确认就不部署」「Esc 不写 `.deploy.conf`」「目标按架构隔离」「非法目标拒绝」「SDK 缓存写绝对路径」「末尾无换行时追加不并进上一行」「Host 候选已剥注释」「strip/upx 失败即失败」这几条——这些行为改错了单看能不能编译完全发现不了。
 - `contrib/usr/libexec/xtp-rs/stats_reporter.sh` 的纯函数受 `contrib/tests/stats-reporter-test.sh` 约束：改动后必须跑一次。该脚本不自己解析 JSON —— API 响应交给 `jq` 或 OpenWrt 的 `jsonfilter`，两者语义差异（`-e` 前缀、`-t` 打印类型、缺失/null 的返回码）已由 `json_get` / `json_has_outbounds` 两个包装函数吸收，新增取数逻辑必须走这两个函数，别在不同分支里各写一套。单测在装了 jq 的本机和只有 jsonfilter 的 OpenWrt 上都要跑（`STATS_REPORTER_TEST=1` 时脚本只定义函数、不启动服务）。
 
 ## Git 规范
