@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -727,11 +728,30 @@ impl Upstream {
             .store(DEFAULT_SCORE, Ordering::Relaxed);
         self.quic_downlink_score
             .store(DEFAULT_SCORE, Ordering::Relaxed);
+
+        // 相对评分的新鲜度时间戳一并清零：否则惩罚前刚刚记录的速率与探针质量在
+        // quic_stale_secs（默认 180 秒）内仍会被 rescore_round 视为新鲜样本，
+        // 2 秒后立刻把分数重新拉回高位。
+        // 不清 no_reply_since_secs：它是黑洞衰减锚点，收到真实回包字节才会清零，
+        // 在此清空反而会削弱对黑洞链路的惩罚。
+        self.throughput_updated_secs.store(0, Ordering::Relaxed);
+        self.probe_quality_up_secs.store(0, Ordering::Relaxed);
+        self.probe_quality_down_secs.store(0, Ordering::Relaxed);
+
+        // 只刷新原本已有过 QUIC 探针的方向：未启用 QUIC 探针时这两个时间戳为 0，
+        // 若无条件写成 now 会把 quic_valid 永久置为 true，180 秒后假探针衰减到
+        // MINIMAL_SCORE(10) 且永不更新，导致该上游此后最高只剩 60% 分数。
         let now = now_secs();
-        self.quic_uplink_last_update_secs
-            .store(now, Ordering::Relaxed);
-        self.quic_downlink_last_update_secs
-            .store(now, Ordering::Relaxed);
+        let _ = self.quic_uplink_last_update_secs.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |prev| (prev > 0).then_some(now),
+        );
+        let _ = self.quic_downlink_last_update_secs.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |prev| (prev > 0).then_some(now),
+        );
     }
 
     /// 链路是否应当避让（忽略分数的策略靠它实现"优先剔除失败链路"）：
@@ -1501,32 +1521,48 @@ pub struct ShadowQuicReport {
     pub link: Option<String>,
 }
 
+const STATS_SOCKET_PATH: &str = "/tmp/xtp-rs-report.sock";
+
 pub async fn run_upstream_stats_listener(
     state_swap: Arc<ArcSwap<AppState>>,
     cancel: CancellationToken,
 ) {
-    const PATH: &str = "/tmp/xtp-rs-report.sock";
-
     // 启动时清理可能存在的旧文件（仅进程启动时执行一次）
-    let _ = tokio::fs::remove_file(PATH).await;
+    let _ = tokio::fs::remove_file(STATS_SOCKET_PATH).await;
 
-    let sock = match UnixDatagram::bind(PATH) {
+    let sock = match UnixDatagram::bind(STATS_SOCKET_PATH) {
         Ok(s) => s,
         Err(e) => {
-            error!(path = %PATH, error = format!("{:#}", e), "stats listener bind failed");
+            error!(
+                path = %STATS_SOCKET_PATH,
+                error = format!("{:#}", e),
+                "stats listener bind failed"
+            );
             return;
         }
     };
 
+    let mode = state_swap.load().config.stats_socket_mode;
     #[cfg(target_os = "linux")]
-    if let Err(e) = std::fs::set_permissions(PATH, std::fs::Permissions::from_mode(0o777)) {
-        error!(error = format!("{:#}", e), "stats listener chmod failed");
+    if let Err(e) =
+        std::fs::set_permissions(STATS_SOCKET_PATH, std::fs::Permissions::from_mode(mode))
+    {
+        error!(
+            path = %STATS_SOCKET_PATH,
+            mode = format!("{mode:#o}"),
+            error = format!("{:#}", e),
+            "stats listener chmod failed"
+        );
         // chmod 失败但 socket 已创建，清理掉避免残留
-        let _ = tokio::fs::remove_file(PATH).await;
+        let _ = tokio::fs::remove_file(STATS_SOCKET_PATH).await;
         return;
     }
 
-    info!(path = %PATH, "upstream stats listener bound");
+    info!(
+        path = %STATS_SOCKET_PATH,
+        mode = format!("{mode:#o}"),
+        "upstream stats listener bound"
+    );
 
     let mut buf = vec![0u8; 2048];
 
@@ -1578,7 +1614,7 @@ pub async fn run_upstream_stats_listener(
                    }
                    Err(e) => {
                         error!(
-                            path = %PATH, error = format!("{:#}", e), "stats recv error"
+                            path = %STATS_SOCKET_PATH, error = format!("{:#}", e), "stats recv error"
                         );
                         tokio::select! {
                             biased;
@@ -1594,7 +1630,7 @@ pub async fn run_upstream_stats_listener(
         }
     }
 
-    let _ = tokio::fs::remove_file(PATH).await;
+    let _ = tokio::fs::remove_file(STATS_SOCKET_PATH).await;
     info!("upstream stats listener exited, socket removed");
 }
 
@@ -4364,6 +4400,102 @@ mod tests {
             before,
             "过期的质量上报不得被当成新样本"
         );
+    }
+
+    /// 惩罚必须使故障前的新鲜速率与探针质量失效，避免相对评分在 2 秒后立刻把分数拉回高位；
+    /// 同时不得清空 `no_reply_since_secs`，以免削弱黑洞衰减惩罚。
+    #[test]
+    fn penalize_invalidates_fresh_samples_for_relative_rescore() {
+        let now = now_secs();
+        let up = Upstream::new(
+            "u",
+            "127.0.0.1:1".parse().unwrap(),
+            vec!["g".to_string()],
+            1.0,
+        );
+        store_f64(&up.throughput_rate_mibs, 20.0);
+        up.throughput_updated_secs.store(now, Ordering::Relaxed);
+        up.set_probe_quality(0.9, Some("uplink"));
+        up.set_probe_quality(0.9, Some("downlink"));
+        set_tcp_score(&up, 900);
+        set_quic_uplink(&up, 900);
+        set_quic_downlink(&up, 900);
+        let blackhole_since = now.saturating_sub(10);
+        up.no_reply_since_secs
+            .store(blackhole_since, Ordering::Relaxed);
+
+        up.penalize();
+
+        let mut rate_ema = HashMap::new();
+        let mut up_ema = HashMap::new();
+        let mut down_ema = HashMap::new();
+        rescore_round(
+            &[Arc::clone(&up)],
+            now + 2,
+            180,
+            &mut rate_ema,
+            &mut up_ema,
+            &mut down_ema,
+        );
+
+        assert_eq!(
+            up.tcp_score_raw(),
+            DEFAULT_SCORE,
+            "故障前的吞吐样本不得在惩罚后把 TCP 分重新拉起"
+        );
+        assert_eq!(
+            up.quic_uplink_score_raw(),
+            DEFAULT_SCORE,
+            "故障前的上行探针质量不得在惩罚后把 QUIC 分重新拉起"
+        );
+        assert_eq!(
+            up.quic_downlink_score_raw(),
+            DEFAULT_SCORE,
+            "故障前的下行探针质量不得在惩罚后把 QUIC 分重新拉起"
+        );
+        assert_eq!(
+            up.no_reply_since_secs.load(Ordering::Relaxed),
+            blackhole_since,
+            "惩罚不得清空黑洞衰减锚点"
+        );
+    }
+
+    /// 未启用 QUIC 探针时，单次 penalize 不得捏造 QUIC 探针时间戳：否则 180 秒后
+    /// 假探针衰减到 MINIMAL_SCORE(10) 且永不更新，恢复满速后最高也被永久锁死在 604 分。
+    #[test]
+    fn penalize_does_not_fabricate_quic_probe_timestamps() {
+        let now = now_secs();
+        let no_quic = make_upstream("no-quic");
+        assert_eq!(no_quic.quic_uplink_last_update_secs(), 0);
+        assert_eq!(no_quic.quic_downlink_last_update_secs(), 0);
+
+        no_quic.penalize();
+        assert_eq!(
+            no_quic.quic_uplink_last_update_secs(),
+            0,
+            "未收到过上行探针时不得写入假时间戳"
+        );
+        assert_eq!(
+            no_quic.quic_downlink_last_update_secs(),
+            0,
+            "未收到过下行探针时不得写入假时间戳"
+        );
+        assert_eq!(no_quic.score_at(now), DEFAULT_SCORE);
+
+        // 恢复满速并越过 quic_stale_secs 后，应按纯 TCP 拿到 1000 分而不是被压在 604 分
+        set_tcp_score(&no_quic, 1000);
+        assert_eq!(
+            no_quic.score_at(now + DEFAULT_QUIC_STALE_SECS + 60),
+            1000,
+            "无 QUIC 探针的上游恢复后不应受假探针衰减影响"
+        );
+
+        // 对照：原本有上行探针、无下行探针的上游，惩罚后只刷新上行、不捏造下行
+        let uplink_only = make_upstream("uplink-only");
+        set_quic_uplink(&uplink_only, 900);
+        uplink_only.penalize();
+        assert!(uplink_only.quic_uplink_last_update_secs() > 0);
+        assert_eq!(uplink_only.quic_downlink_last_update_secs(), 0);
     }
 
     #[test]
