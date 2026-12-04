@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::sniff::{SniffConfig, sniff_domain};
-use crate::socket_factory::SocketFactory;
+use crate::socket_factory::connect_tcp_stream;
 use crate::socks5::{Socks5Target, socks5_connect};
 use crate::state::AppState;
 use crate::upstream::Upstream;
@@ -173,8 +173,7 @@ pub async fn direct_connect(
     tcp_nodelay: bool,
 ) -> Result<TcpStream> {
     debug!(dst = %orig_dst, "direct connect");
-    SocketFactory::new()
-        .connect_tcp_stream(orig_dst, fwmark, tcp_nodelay)
+    connect_tcp_stream(orig_dst, fwmark, tcp_nodelay)
         .await
         .with_context(|| format!("direct connect to {orig_dst} failed"))
 }

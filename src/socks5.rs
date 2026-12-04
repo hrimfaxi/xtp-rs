@@ -5,7 +5,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tracing::{debug, trace};
 
-use crate::socket_factory::SocketFactory;
+use crate::socket_factory::{connect_tcp_stream, create_direct_udp_socket};
 use crate::util::hex_encode;
 
 #[derive(Debug)]
@@ -241,8 +241,7 @@ pub async fn socks5_connect(
     tcp_nodelay: bool,
 ) -> Result<TcpStream> {
     trace!(proxy = %socks5_addr, "SOCKS5 TCP connect");
-    let mut stream = SocketFactory::new()
-        .connect_tcp_stream(socks5_addr, fwmark, tcp_nodelay)
+    let mut stream = connect_tcp_stream(socks5_addr, fwmark, tcp_nodelay)
         .await
         .with_context(|| format!("SOCKS5 TCP connect to proxy {socks5_addr} failed"))?;
 
@@ -338,8 +337,7 @@ pub async fn socks5_udp_associate_for_client(
     tcp_nodelay: bool,
 ) -> Result<Socks5UdpAssoc> {
     trace!(proxy = %socks5_addr, "SOCKS5 UDP ASSOCIATE control connect");
-    let mut control = SocketFactory::new()
-        .connect_tcp_stream(socks5_addr, fwmark, tcp_nodelay)
+    let mut control = connect_tcp_stream(socks5_addr, fwmark, tcp_nodelay)
         .await
         .with_context(|| {
             format!("SOCKS5 UDP ASSOCIATE control connect to proxy {socks5_addr} failed")
@@ -456,13 +454,9 @@ pub async fn socks5_udp_associate_for_client(
         "SOCKS5 UDP ASSOCIATE resolved relay address"
     );
 
-    let udp_socket = SocketFactory::new()
-        .connect_direct_udp(relay_addr, fwmark)
-        .with_context(|| {
-            format!(
-                "SOCKS5 UDP ASSOCIATE: failed to create/connect UDP relay socket to {relay_addr}"
-            )
-        })?;
+    let udp_socket = create_direct_udp_socket(relay_addr, fwmark).with_context(|| {
+        format!("SOCKS5 UDP ASSOCIATE: failed to create/connect UDP relay socket to {relay_addr}")
+    })?;
 
     Ok(Socks5UdpAssoc {
         _control: control,

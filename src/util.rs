@@ -236,18 +236,7 @@ pub fn parse_ip_net_list(list: &[String]) -> Result<Vec<IpNet>> {
             if s.is_empty() {
                 bail!("empty IP/CIDR entry");
             }
-            if let Ok(net) = s.parse::<IpNet>() {
-                return Ok(net);
-            }
-            let ip: IpAddr = s
-                .parse()
-                .with_context(|| format!("invalid IP/CIDR '{}'", raw))?;
-            let prefix_len = match ip {
-                IpAddr::V4(_) => 32,
-                IpAddr::V6(_) => 128,
-            };
-            IpNet::new(ip, prefix_len)
-                .with_context(|| format!("failed to build host network from '{}'", raw))
+            parse_ip_or_cidr(s).with_context(|| format!("invalid IP/CIDR '{}'", raw))
         })
         .collect()
 }
@@ -538,9 +527,16 @@ mod tests {
     // ---- parse_ip_net_list ----
     #[test]
     fn parse_ip_and_cidr() {
-        let list = vec!["1.2.3.4".to_string(), "10.0.0.0/8".to_string()];
+        let list = vec![
+            " 1.2.3.4 ".to_string(),
+            "10.0.0.0/8".to_string(),
+            " 2001:db8::1 ".to_string(),
+        ];
         let nets = parse_ip_net_list(&list).unwrap();
-        assert_eq!(nets.len(), 2);
+        assert_eq!(nets.len(), 3);
+        assert_eq!(nets[0], "1.2.3.4/32".parse::<IpNet>().unwrap());
+        assert_eq!(nets[1], "10.0.0.0/8".parse::<IpNet>().unwrap());
+        assert_eq!(nets[2], "2001:db8::1/128".parse::<IpNet>().unwrap());
     }
 
     #[test]

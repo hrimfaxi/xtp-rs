@@ -23,7 +23,8 @@ use crate::cli::{Config, PortForwardProto, ProxyMode, parse_listen_addr};
 use crate::sniff::udp::UdpSnifferEngine;
 use crate::sniff::{Sniffer, build_sniffers, build_udp_sniffers};
 use crate::socket_factory::{
-    SocketFactory, create_tproxy_tcp_listeners, create_tproxy_udp_sockets,
+    bind_port_forward_udp_listener, bind_tcp_listener, create_tproxy_tcp_listeners,
+    create_tproxy_udp_sockets,
 };
 use crate::tcp::{run_tcp_port_forward, tcp_accept_loop};
 use crate::udp::{UdpRuntime, run_udp_gc_loop, run_udp_loop, run_udp_port_forward};
@@ -1176,14 +1177,13 @@ impl AppState {
 
             match pf.network {
                 PortForwardProto::Tcp => {
-                    let listener = SocketFactory::new()
-                        .bind_tcp_listener(
-                            bind_addr, true,  // reuse_addr
-                            false, // transparent
-                            None,  // only_v6
-                            1024,  // backlog
-                        )
-                        .with_context(|| format!("port-forward TCP bind {}", bind_addr))?;
+                    let listener = bind_tcp_listener(
+                        bind_addr, true,  // reuse_addr
+                        false, // transparent
+                        None,  // only_v6
+                        1024,  // backlog
+                    )
+                    .with_context(|| format!("port-forward TCP bind {}", bind_addr))?;
                     prepared.push(Prepared::Tcp {
                         listener,
                         remote: remote_addr,
@@ -1191,8 +1191,7 @@ impl AppState {
                     });
                 }
                 PortForwardProto::Udp => {
-                    let socket = SocketFactory::new()
-                        .bind_port_forward_udp_listener(bind_addr)
+                    let socket = bind_port_forward_udp_listener(bind_addr)
                         .with_context(|| format!("port-forward UDP bind {}", bind_addr))?;
                     prepared.push(Prepared::Udp {
                         socket,
@@ -1202,11 +1201,9 @@ impl AppState {
                     });
                 }
                 PortForwardProto::Both => {
-                    let tcp_listener = SocketFactory::new()
-                        .bind_tcp_listener(bind_addr, true, false, None, 1024)
+                    let tcp_listener = bind_tcp_listener(bind_addr, true, false, None, 1024)
                         .with_context(|| format!("port-forward TCP bind {}", bind_addr))?;
-                    let udp_socket = SocketFactory::new()
-                        .bind_port_forward_udp_listener(bind_addr)
+                    let udp_socket = bind_port_forward_udp_listener(bind_addr)
                         .with_context(|| format!("port-forward UDP bind {}", bind_addr))?;
                     prepared.push(Prepared::Both {
                         tcp_listener,
