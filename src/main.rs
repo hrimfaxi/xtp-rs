@@ -100,6 +100,11 @@ async fn main() -> Result<()> {
     warn_if_half_close_timeout_disabled_by_splice(&config);
     warn_unknown_config_keys(&config_str, &config);
 
+    // 在创建监听套接字与启动后台任务前先注册 SIGINT / SIGTERM 处理器：
+    // 即使服务管理器在启动途中立刻发送 SIGTERM，信号也会被 tokio 信号队列缓存，
+    // 不会按内核默认动作直接杀进程，确保后续 stats socket 清理与任务排空正常执行。
+    let shutdown_signals = ShutdownSignals::install()?;
+
     let app_state = AppState::build(config, cli.config.clone()).await?;
     let state = Arc::new(ArcSwap::from(Arc::new(app_state)));
 
@@ -141,7 +146,7 @@ async fn main() -> Result<()> {
 
                     info!("SIGHUP received, reloading config...");
                     if let Err(e) = reload_config(Arc::clone(&state_for_sighup)).await {
-                            error!(error = format!("{:#}", e), "reload failed");
+                        error!(error = format!("{:#}", e), "reload failed");
                     }
                 }
             }
@@ -177,8 +182,8 @@ async fn main() -> Result<()> {
         }
     });
 
-    tokio::signal::ctrl_c().await?;
-    info!("shutting down");
+    let sig = shutdown_signals.wait().await;
+    info!(signal = sig, "shutting down");
 
     // 先停全局 stats listener（它有 socket 文件要清理）
     if !stats_guard.shutdown(Duration::from_secs(1)).await {
@@ -203,11 +208,46 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// 退出信号接收器：同时监听 `SIGINT`（Ctrl-C）与 `SIGTERM`（systemd / OpenWrt procd 停服）。
+///
+/// 必须在创建监听与启动后台任务之前调用 [`ShutdownSignals::install`] 注册处理器，
+/// 避免服务启动中途收到 `SIGTERM` 时被内核直接终止、遗留 socket 文件。
+struct ShutdownSignals {
+    sigint: tokio::signal::unix::Signal,
+    sigterm: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    fn install() -> Result<Self> {
+        let sigint = signal(SignalKind::interrupt()).context("failed to install SIGINT handler")?;
+        let sigterm =
+            signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
+        Ok(Self { sigint, sigterm })
+    }
+
+    async fn wait(mut self) -> &'static str {
+        tokio::select! {
+            _ = self.sigint.recv() => "SIGINT",
+            _ = self.sigterm.recv() => "SIGTERM",
+        }
+    }
+}
+
+fn check_reload_stats_socket_mode(old_mode: u32, new_mode: u32) -> Result<()> {
+    if new_mode != old_mode {
+        anyhow::bail!(
+            "stats_socket_mode cannot be changed on SIGHUP reload (current {old_mode:#o}, requested {new_mode:#o}); restart xtp-rs to apply"
+        );
+    }
+    Ok(())
+}
+
 async fn reload_config(state: Arc<ArcSwap<AppState>>) -> Result<()> {
     let old_snapshot = state.load_full();
     let path = old_snapshot.config_path.clone();
+    let old_stats_mode = old_snapshot.config.stats_socket_mode;
 
-    // 不要持有 old_snapshot 做太多事，这里只是拿 config path。
+    // 不要持有 old_snapshot 做太多事，这里只是拿 config path 与启动期只读配置。
     drop(old_snapshot);
 
     // 1. 先读取并构建新配置。失败时旧 generation 完全不动。
@@ -218,6 +258,7 @@ async fn reload_config(state: Arc<ArcSwap<AppState>>) -> Result<()> {
     let mut config: Config = toml::from_str(&config_str).context("invalid config")?;
     config.normalize_geosite_tags();
     config.validate()?;
+    check_reload_stats_socket_mode(old_stats_mode, config.stats_socket_mode)?;
     warn_unknown_config_keys(&config_str, &config);
     // 提前校验 log filter，失败时旧 generation 不动
     let new_filter = build_env_filter(&config)?;
@@ -270,4 +311,32 @@ async fn reload_config(state: Arc<ArcSwap<AppState>>) -> Result<()> {
 
     info!(path = %path, "config reloaded");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_signals_buffers_sigterm_sent_before_wait() {
+        let shutdown = ShutdownSignals::install().expect("install signal handlers");
+
+        // 模拟服务在启动途中（尚未进入 wait() 时）就收到 SIGTERM
+        let rc = unsafe { libc::raise(libc::SIGTERM) };
+        assert_eq!(rc, 0, "raise(SIGTERM) should succeed");
+
+        let sig = tokio::time::timeout(Duration::from_secs(2), shutdown.wait())
+            .await
+            .expect("buffered SIGTERM should be delivered immediately");
+        assert_eq!(sig, "SIGTERM");
+    }
+
+    #[test]
+    fn reload_rejects_stats_socket_mode_change() {
+        assert!(check_reload_stats_socket_mode(0o666, 0o666).is_ok());
+        let err = check_reload_stats_socket_mode(0o666, 0o600)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("restart xtp-rs"), "{err}");
+    }
 }

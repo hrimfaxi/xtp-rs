@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use tracing::warn;
 
 use crate::upstream::{DEFAULT_STRATEGY_KEY, Upstream, UpstreamSet, UpstreamStrategy};
-use crate::util::parse_ip_or_cidr;
+use crate::util::{parse_ip_net_list, parse_ip_or_cidr};
 
 #[derive(Parser)]
 #[command(
@@ -624,6 +624,15 @@ pub struct Config {
     /// 并发插入时可能短暂超出若干条（判定与写入不是同一个原子操作），超出后
     /// 保持到过期，只是不再增长。`0` 表示不缓存。默认 4096。
     pub route_cache_max: usize,
+
+    #[serde(default = "default_stats_socket_mode")]
+    /// 上游质量上报 Unix socket（`/tmp/xtp-rs-report.sock`）的文件权限（八进制）。
+    ///
+    /// 默认 `0o666`：兼容 OpenWrt `ujail`（`nobody` 运行）及不同用户下的上报进程，
+    /// 同时去掉对 socket 无意义的执行位 `+x`。多用户 Linux 主机可按需在配置中用
+    /// TOML 八进制字面量收紧（如 `stats_socket_mode = 0o660` 或 `0o600`）。
+    /// 允许范围：`0o001..=0o777`（十进制误写如 `666`/`600` 会因超过 `0o777` 被拒绝）。
+    pub stats_socket_mode: u32,
 }
 
 pub fn default_listen() -> String {
@@ -788,6 +797,10 @@ pub fn default_route_cache_max() -> usize {
     4096
 }
 
+pub fn default_stats_socket_mode() -> u32 {
+    0o666
+}
+
 pub fn parse_listen_addr(listen: &str) -> Result<(IpAddr, u16)> {
     let addr: SocketAddr = listen
         .parse()
@@ -858,23 +871,60 @@ fn check_duplicate_cidr_keys<'a>(
     Ok(())
 }
 
+/// 校验 upstream 列表非空且 id 非空、不重复（供 `validate` 与 `build_upstream_set` 共用）。
+fn validate_upstream_ids(upstreams: &[UpstreamConfig]) -> Result<()> {
+    if upstreams.is_empty() {
+        bail!("upstream array must not be empty");
+    }
+
+    let mut ids = std::collections::HashSet::new();
+
+    for u in upstreams {
+        let trimmed = u.id.trim();
+        if trimmed.is_empty() {
+            bail!("upstream id must not be empty");
+        }
+        if !ids.insert(trimmed) {
+            bail!("duplicate upstream id: {}", trimmed);
+        }
+    }
+
+    Ok(())
+}
+
+fn is_ipv4_mapped_v6(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
+}
+
+/// 静态判断 tproxy 监听地址与 port_forward 绑定地址在同端口下是否必然重叠。
+///
+/// 不探测宿主 `net.ipv6.bindv6only`：只拦截不依赖内核双栈默认值的确定性冲突：
+/// - 相同地址；
+/// - tproxy 监听 `[::]`（总是同时绑定 `0.0.0.0` 与 `[::]`）与任意同端口转发；
+/// - 同族通配地址覆盖具体地址（`0.0.0.0` 与 IPv4；port_forward `[::]` 与 IPv6）。
+///
+/// 依赖内核双栈默认值的组合（如 IPv4 TPROXY + 同端口 `[::]` 转发、转发侧 `::ffff:...`）
+/// 交由实际 `bind()` 决定。
+fn listen_and_bind_conflict(listen_ip: IpAddr, bind_ip: IpAddr) -> bool {
+    if listen_ip == bind_ip {
+        return true;
+    }
+    let tproxy_covers = match listen_ip {
+        IpAddr::V6(v6) if v6.is_unspecified() => true,
+        IpAddr::V4(v4) if v4.is_unspecified() => bind_ip.is_ipv4(),
+        _ => false,
+    };
+    let pf_covers = match bind_ip {
+        IpAddr::V6(v6) if v6.is_unspecified() => listen_ip.is_ipv6(),
+        IpAddr::V4(v4) if v4.is_unspecified() => listen_ip.is_ipv4(),
+        _ => false,
+    };
+    tproxy_covers || pf_covers
+}
+
 impl Config {
     pub fn build_upstream_set(&self) -> anyhow::Result<UpstreamSet> {
-        if self.upstream.is_empty() {
-            bail!("upstream array must not be empty");
-        }
-
-        let mut ids = std::collections::HashSet::new();
-
-        for u in &self.upstream {
-            let trimmed = u.id.trim();
-            if trimmed.is_empty() {
-                bail!("upstream id must not be empty");
-            }
-            if !ids.insert(trimmed) {
-                bail!("duplicate upstream id: {}", trimmed);
-            }
-        }
+        validate_upstream_ids(&self.upstream)?;
 
         let items = self
             .upstream
@@ -897,6 +947,11 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(ref level) = self.log_level {
+            tracing_subscriber::EnvFilter::try_new(level)
+                .with_context(|| format!("invalid log_level '{}'", level))?;
+        }
+
         if self.quic_weight > 100 {
             bail!("quic_weight must be in range 0..=100");
         }
@@ -926,6 +981,19 @@ impl Config {
                 "relative_rescore_interval_secs must be > 0 when enable_relative_scoring is true"
             );
         }
+
+        if self.stats_socket_mode == 0 || self.stats_socket_mode > 0o777 {
+            bail!(
+                "stats_socket_mode must be in 0o001..=0o777 (use TOML octal like 0o666/0o660/0o600), got {:#o} ({})",
+                self.stats_socket_mode,
+                self.stats_socket_mode
+            );
+        }
+
+        parse_ip_net_list(&self.force_direct_ips).context("failed to parse force_direct_ips")?;
+        parse_ip_net_list(&self.force_socks5_ips).context("failed to parse force_socks5_ips")?;
+
+        validate_upstream_ids(&self.upstream)?;
 
         for u in &self.upstream {
             if !u.gain.is_finite() || u.gain <= 0.0 {
@@ -1033,17 +1101,28 @@ impl Config {
 
         let (listen_ip, listen_port) =
             parse_listen_addr(&self.listen).context("invalid listen address")?;
+        if is_ipv4_mapped_v6(listen_ip) {
+            bail!(
+                "tproxy listen address '{}' uses an IPv4-mapped IPv6 address which cannot be bound with IPV6_V6ONLY",
+                self.listen
+            );
+        }
 
         for pf in &self.port_forward {
             let bind: SocketAddr = pf
                 .bind
                 .parse()
                 .with_context(|| format!("invalid port-forward bind '{}'", pf.bind))?;
+            let _remote: SocketAddr = pf
+                .remote
+                .parse()
+                .with_context(|| format!("invalid port-forward remote '{}'", pf.remote))?;
 
-            if bind.ip() == listen_ip && bind.port() == listen_port {
+            if bind.port() == listen_port && listen_and_bind_conflict(listen_ip, bind.ip()) {
                 bail!(
-                    "port-forward bind {} conflicts with tproxy listen address",
-                    bind
+                    "port-forward bind {} conflicts with tproxy listen address {}",
+                    bind,
+                    self.listen
                 );
             }
         }
@@ -1222,6 +1301,7 @@ mod tests {
             connect_timeout_secs: 20,
             route_cache_ttl_secs: 5,
             route_cache_max: 4096,
+            stats_socket_mode: default_stats_socket_mode(),
         }
     }
 
@@ -1815,6 +1895,138 @@ alias = "香港-01"
                 "别名键与用户自定义 map 键不应误报"
             );
             assert_eq!(cfg.upstream[0].alias.as_deref(), Some("香港-01"));
+        }
+    }
+
+    #[test]
+    fn stats_socket_mode_defaults_to_0666_and_validates_octal_range() {
+        let default_cfg: Config =
+            toml::from_str("[[upstream]]\nid = \"u1\"\naddr = \"127.0.0.1:1080\"").unwrap();
+        assert_eq!(default_cfg.stats_socket_mode, 0o666);
+        assert!(default_cfg.validate().is_ok());
+
+        let tight: Config = toml::from_str(
+            "stats_socket_mode = 0o660\n[[upstream]]\nid = \"u1\"\naddr = \"127.0.0.1:1080\"",
+        )
+        .unwrap();
+        assert_eq!(tight.stats_socket_mode, 0o660);
+        assert!(tight.validate().is_ok());
+
+        // 常见十进制误写（666 / 600）与 0 都必须被拒绝
+        for bad in [0u32, 600, 666, 0o1777] {
+            let mut cfg = minimal_config();
+            cfg.stats_socket_mode = bad;
+            assert!(
+                cfg.validate().is_err(),
+                "stats_socket_mode={bad} ({bad:#o}) 应被拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_startup_only_config_errors() {
+        // 1. 空 / 重复 upstream.id
+        let mut empty_id = minimal_config();
+        empty_id.upstream[0].id = "   ".into();
+        assert!(empty_id.validate().is_err());
+
+        let mut dup_id = minimal_config();
+        dup_id.upstream.push(UpstreamConfig {
+            id: dup_id.upstream[0].id.clone(),
+            alias: None,
+            addr: "127.0.0.1:1081".parse().unwrap(),
+            groups: None,
+            gain: default_gain(),
+        });
+        assert!(dup_id.validate().is_err());
+
+        // 2. port_forward.remote 非法（如域名）
+        let mut bad_remote = minimal_config();
+        bad_remote.port_forward.push(PortForward {
+            name: None,
+            bind: "127.0.0.1:5353".into(),
+            remote: "dns.google:53".into(),
+            network: PortForwardProto::Udp,
+        });
+        assert!(bad_remote.validate().is_err());
+
+        // 3. 双栈 listen [::]:10810 与 port_forward 0.0.0.0:10810 冲突（与宿主 bindv6only 无关）
+        let mut dual_stack_conflict = minimal_config();
+        dual_stack_conflict.listen = "[::]:10810".into();
+        dual_stack_conflict.port_forward.push(PortForward {
+            name: None,
+            bind: "0.0.0.0:10810".into(),
+            remote: "8.8.8.8:53".into(),
+            network: PortForwardProto::Udp,
+        });
+        assert!(dual_stack_conflict.validate().is_err());
+
+        // tproxy 总是以 IPV6_V6ONLY=true 绑定 IPv6，IPv4-mapped IPv6 地址必定无法绑定
+        let mut bad_mapped_listen = minimal_config();
+        bad_mapped_listen.listen = "[::ffff:127.0.0.1]:10810".into();
+        assert!(bad_mapped_listen.validate().is_err());
+
+        // 4. 非法 log_level
+        let mut bad_log = minimal_config();
+        bad_log.log_level = Some("xtp_rs=[broken".into());
+        assert!(bad_log.validate().is_err());
+
+        let mut good_log = minimal_config();
+        good_log.log_level = Some("info,xtp_rs=debug".into());
+        assert!(good_log.validate().is_ok());
+
+        // 5. force_direct_ips / force_socks5_ips 非法条目
+        let mut bad_direct_ip = minimal_config();
+        bad_direct_ip.force_direct_ips = vec!["not-an-ip".into()];
+        assert!(bad_direct_ip.validate().is_err());
+
+        let mut bad_socks5_ip = minimal_config();
+        bad_socks5_ip.force_socks5_ips = vec!["10.0.0.0/99".into()];
+        assert!(bad_socks5_ip.validate().is_err());
+    }
+
+    #[test]
+    fn validate_port_forward_wildcard_and_specific_overlap_rules() {
+        let make_cfg = |listen: &str, bind: &str| {
+            let mut cfg = minimal_config();
+            cfg.listen = listen.into();
+            cfg.port_forward.push(PortForward {
+                name: None,
+                bind: bind.into(),
+                remote: "8.8.8.8:53".into(),
+                network: PortForwardProto::Tcp,
+            });
+            cfg
+        };
+
+        // 可静态判定的确定性同端口冲突 -> 拒绝
+        for (listen, bind) in [
+            ("0.0.0.0:10810", "127.0.0.1:10810"),
+            ("127.0.0.1:10810", "0.0.0.0:10810"),
+            ("[::]:10810", "127.0.0.1:10810"),
+            ("[::]:10810", "[::1]:10810"),
+            ("[::1]:10810", "[::]:10810"),
+        ] {
+            assert!(
+                make_cfg(listen, bind).validate().is_err(),
+                "listen={listen} 与 bind={bind} 存在静态地址重叠，应被拒绝"
+            );
+        }
+
+        // 两个不同的具体地址同端口、IPv4 通配与纯 IPv6 同端口，以及依赖内核 bindv6only
+        // 默认值的组合（IPv4 TPROXY + 同端口 [::] 转发、转发侧 ::ffff:*）-> 不静态拒绝，交由 bind() 判定
+        for (listen, bind) in [
+            ("127.0.0.1:10810", "192.168.1.1:10810"),
+            ("127.0.0.1:10810", "[::1]:10810"),
+            ("0.0.0.0:10810", "[::1]:10810"),
+            ("0.0.0.0:10810", "[::]:10810"),
+            ("127.0.0.1:10810", "[::]:10810"),
+            ("0.0.0.0:10810", "[::ffff:127.0.0.1]:5353"),
+        ] {
+            assert!(
+                make_cfg(listen, bind).validate().is_ok(),
+                "listen={listen} 与 bind={bind} 不应被 --check 静态拒绝"
+            );
         }
     }
 }

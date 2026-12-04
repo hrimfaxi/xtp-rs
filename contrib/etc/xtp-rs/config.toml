@@ -302,6 +302,10 @@ quic_weight = 40
 # 默认值：2。
 # relative_rescore_interval_secs = 2
 
+# 上游质量上报 Unix socket（/tmp/xtp-rs-report.sock）的文件权限（TOML 八进制，仅启动时生效，不支持 SIGHUP 热重载）。
+# 默认值：0o666（兼容 OpenWrt ujail 与跨用户上报）；多用户 Linux 可按需收紧如 0o660 / 0o600。
+# stats_socket_mode = 0o666
+
 # 上游分数打印间隔（秒），仅在日志级别为 info（默认）及以上时生效。
 # 每轮输出一张按有效分降序的表格（flags 图例、列含义见
 # docs/工作原理.md 的「5.5 分数打印」）：
