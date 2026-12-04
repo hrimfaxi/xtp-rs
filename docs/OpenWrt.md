@@ -176,7 +176,7 @@ uci commit xtp-rs
 - 国内 QUIC 命中 `china_ips` / `china_ip6s` 故不受影响。**注意“国内”取决于列表新鲜度**：列表里没有的国内 IP 会被当成境外而拦下（结果是回落 TCP，不是断网），所以列表要按 [中国大陆 IP 直连](#中国大陆-ip-直连) 的建议定期刷新。
 - 对应地址族的列表缺失或损坏时只跳过该族规则并告警 —— 此时该族境外 QUIC 是**放行**而非拦截。
 - 保留地址不影响：xtp-rs 自身出站（`fwmark` 等于旁路标记）与 `local_ip` 在更前面的规则里已 `return`，上游隧道不受影响。
-- 排除项复用 `reserved_ip` / `reserved_ip6` 集合（保留网段 + `ext_reserved_ip`；`fc00::/7` 已覆盖 `fd00::/8`），并单独排除 `192.168.0.0/16`：内网 UDP 命中 `udp_ports`（默认含 443）时会从 `lan_udp_ports` 子链 `return` 回父链，而 `192.168/16` 刻意不在 `reserved_ip` 里（内网 UDP 命中代理端口时仍需可代理），不排除会把内网 QUIC 误拦。**内网服务若用公网地址访问**（split-horizon、服务直接绑在公网 IP 上），该地址要加进 `ext_reserved_ip`，否则会被当成境外。
+- 排除项复用 `reserved_ip` / `reserved_ip6` 集合（保留网段 + `ext_reserved_ip`），并单独排除 `192.168.0.0/16` 与 `fd00::/8`：内网 UDP 命中 `udp_ports`（默认含 443）时会从 `lan_udp_ports` 子链 `return` 回父链，而 `192.168/16` 与 `fd00::/8` 刻意不在 `reserved_ip` / `reserved_ip6` 里（内网 UDP 命中代理端口时仍需可代理），不排除会把内网 QUIC 误拦。**内网服务若用公网地址访问**（split-horizon、服务直接绑在公网 IP 上），该地址要加进 `ext_reserved_ip`，否则会被当成境外。
 - 影响范围限于 `XTP_PROXY_INGRESS_IFACES` 列出的入口接口（+ `lo`）出去的流量；从 WAN 进入、要转发给内网服务器的入站流量不经本规则（DNAT 在更早的 `dstnat` 优先级完成，目的地址已变成内网地址）。
 - 已在 flowtable 快路径上的既有会话不再经过 netfilter，开启后可能要等旧流超时或被清掉才完全生效；排查时可 `conntrack -F` 或重启上游设备。
 - 与 `bypass_chnroute` 共用同一份列表：两者任一开启都会 include 集合文件，`bypass_chnroute` 关掉不影响本选项。

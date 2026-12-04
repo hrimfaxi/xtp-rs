@@ -285,12 +285,13 @@ if [ "$XTP_BYPASS_CHNROUTE" = "1" ] || [ "$XTP_BAN_FOREIGN_QUIC" = "1" ]; then
       CHNROUTE6_RETURN="ip6 daddr @china_ip6s counter return"
     fi
     if [ "$XTP_BAN_FOREIGN_QUIC" = "1" ]; then
-      # 同 IPv4：复用 reserved_ip6 排除保留地址。fd00::/8（内网 ULA）包含在
-      # reserved_ip6 的 fc00::/7 里，一并覆盖，无需再单独列。
+      # 同 IPv4：复用 reserved_ip6 排除保留地址，并显式排除 fd00::/8（内网 ULA）：
+      # fd00::/8 与 192.168.0.0/16 对称，刻意不在 reserved_ip6 里（以便内网 UDP 命中
+      # xtp_udp_ports 时能走 lan_udp_ports 进入代理），不排除会把内网 QUIC 误判成"境外"拒绝。
       if [ "$BAN_QUIC_ACTION" = "drop" ]; then
-        BAN_QUIC_V6_RULE="ip6 daddr != @china_ip6s ip6 daddr != @reserved_ip6 udp dport 443 counter drop"
+        BAN_QUIC_V6_RULE="ip6 daddr != @china_ip6s ip6 daddr != @reserved_ip6 ip6 daddr != fd00::/8 udp dport 443 counter drop"
       else
-        BAN_QUIC_V6_RULE="ip6 daddr != @china_ip6s ip6 daddr != @reserved_ip6 udp dport 443 counter reject with icmpv6 port-unreachable"
+        BAN_QUIC_V6_RULE="ip6 daddr != @china_ip6s ip6 daddr != @reserved_ip6 ip6 daddr != fd00::/8 udp dport 443 counter reject with icmpv6 port-unreachable"
       fi
     fi
   else
@@ -564,9 +565,9 @@ RULES_NFT="$(cat <<NFTABLES
 # 即使 udp_ports 含 443，境外 QUIC 也不会进入代理。未开启时这两行为空。
 #
 # 排除项复用 reserved_ip / reserved_ip6（保留网段 + ext_reserved_ip），另需
-# 显式排除 192.168.0.0/16：内网 UDP 命中 udp_ports 时会从 lan_udp_ports 子链
-# return 回父链，且 192.168/16 不在 reserved_ip 里（内网 UDP 命中 proxied
-# 端口时要能被代理），不排除会把内网 QUIC 误判成"境外"而拒绝。
+# 显式排除 192.168.0.0/16 与 fd00::/8：内网 UDP 命中 udp_ports 时会从 lan_udp_ports
+# 子链 return 回父链，且两者均刻意不在 reserved_ip / reserved_ip6 里（内网 UDP
+# 命中 proxied 端口时要能被代理），不排除会把内网 QUIC 误判成"境外"而拒绝。
 #
 
 table inet ${XTP_TABLE_NAME} {
@@ -589,7 +590,7 @@ ${RESERVED_IP_ELEMENTS}
     elements = {
       ::1/128,                 # Loopback
       fe80::/10,               # Link-Local
-      fc00::/7,                # Unique Local Unicast (ULA)
+      fc00::/8,                # ULA 前半段；fd00::/8 刻意留给下方内网分流（与 192.168.0.0/16 对称）
     }
   }
 
@@ -651,7 +652,7 @@ ${BYPASS_SADDR_RULES}
     ip6 daddr fd00::/8 meta l4proto udp jump lan_udp_ports
 
     # 禁止境外 QUIC（uci xtp-rs.main.ban_foreign_quic，默认关闭）：
-    # 内网 / 保留地址已在上面 return，规则内再显式排除 192.168.0.0/16
+    # 内网 / 保留地址已在上面 return，规则内再显式排除 192.168.0.0/16 与 fd00::/8
     # （内网 UDP 命中 udp_ports 时会从 lan_udp_ports 子链 return 回来）。
     # reject 回 port-unreachable 让客户端立即回落 TCP；放在 TPROXY 规则
     # 之前，故 udp_ports 含 443 时境外 QUIC 也不会进入代理。
