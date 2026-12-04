@@ -435,8 +435,18 @@ impl AppState {
         Instant::now()
     }
 
-    /// geosite 是否需要域名 sniff
+    /// 直连/代理判定是否需要域名 sniff（force_*_domains 与 geosite 仅在 smart 模式下生效）。
+    ///
+    /// global / bypass 模式下 `should_direct` 会在域名规则之前直接短路返回，
+    /// 再做嗅探只会让服务端先发数据的协议（SSH / SMTP 等）白等超时。
     pub fn need_geosite_sniff(&self) -> bool {
+        if !matches!(
+            ProxyMode::from_u8(self.runtime.proxy_mode.load(Ordering::Relaxed)),
+            ProxyMode::Smart,
+        ) {
+            return false;
+        }
+
         // force_direct_domains / force_socks5_domains 也需要域名才能匹配
         if !self.force_direct_domains.is_empty() || !self.force_socks5_domains.is_empty() {
             return true;
@@ -446,10 +456,6 @@ impl AppState {
         if self.compiled_geosite.is_some()
             && (!self.config.proxy_geosite_tags.is_empty()
                 || !self.config.direct_geosite_tags.is_empty())
-            && matches!(
-                ProxyMode::from_u8(self.runtime.proxy_mode.load(Ordering::Relaxed)),
-                ProxyMode::Smart,
-            )
         {
             return true;
         }
@@ -1072,9 +1078,12 @@ impl AppState {
                 .spawn(|cancel| run_relative_score_task(state, cancel));
         }
 
-        // 仅在 info 及以上级别启用且 interval > 0 时，启动分数打印任务
+        // 只要 interval > 0 就启动打印任务，不在 spawn 期读 tracing::enabled!(INFO)：
+        // SIGHUP 重载时新 generation 的 spawn 早于日志过滤器热更新，若此时检查旧 filter，
+        // 从 warn 热重载到 info 会导致分数打印任务永远起不来。实际打印门槛由
+        // run_score_printer 内部每轮检查 tracing::enabled!(INFO) 兜住。
         let interval_secs = self.config.upstream_score_printer_interval_secs;
-        if interval_secs > 0 && tracing::enabled!(tracing::Level::INFO) {
+        if interval_secs > 0 {
             self.score_printer
                 .spawn(|cancel| run_score_printer(all_upstreams, interval_secs, cancel));
         }
@@ -1180,7 +1189,7 @@ impl AppState {
                     let listener = bind_tcp_listener(
                         bind_addr, true,  // reuse_addr
                         false, // transparent
-                        None,  // only_v6
+                        None,  // only_v6（沿用宿主 net.ipv6.bindv6only）
                         1024,  // backlog
                     )
                     .with_context(|| format!("port-forward TCP bind {}", bind_addr))?;
@@ -2668,6 +2677,38 @@ addr = "127.0.0.1:1080"
             stopped.load(Ordering::Relaxed),
             2,
             "分数打印与相对评分任务都应在 reload 时被停掉"
+        );
+    }
+
+    /// 配置了 force_direct_domains / force_socks5_domains 时，仅 smart 模式需要为
+    /// 直连判定做域名嗅探；切到 bypass / global 后 should_direct 会直接短路，不得再嗅探。
+    #[test]
+    fn need_geosite_sniff_skips_domain_rules_outside_smart_mode() {
+        let mut state = minimal_app_state();
+        state.force_direct_domains = DomainSet::compile(&[".direct.example".to_string()]);
+
+        state
+            .runtime
+            .proxy_mode
+            .store(ProxyMode::Smart.as_u8(), Ordering::Relaxed);
+        assert!(state.need_geosite_sniff());
+
+        state
+            .runtime
+            .proxy_mode
+            .store(ProxyMode::Bypass.as_u8(), Ordering::Relaxed);
+        assert!(
+            !state.need_geosite_sniff(),
+            "bypass 模式下应跳过直连判定用的域名嗅探"
+        );
+
+        state
+            .runtime
+            .proxy_mode
+            .store(ProxyMode::Global.as_u8(), Ordering::Relaxed);
+        assert!(
+            !state.need_geosite_sniff(),
+            "global 模式下应跳过直连判定用的域名嗅探"
         );
     }
 }
