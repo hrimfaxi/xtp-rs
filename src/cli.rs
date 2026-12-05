@@ -151,6 +151,17 @@ pub struct Config {
     pub udp: bool,
 
     #[serde(default)]
+    /// SOCKS5 入站监听地址（可选），例如 `"0.0.0.0:1080"`。
+    ///
+    /// 设置后在该地址上开一个 SOCKS5 服务端口：客户端 CONNECT 的目标走与 tproxy
+    /// 完全相同的分流与上游选择逻辑（smart/global/bypass、客户端分组路由、
+    /// 动态评分、故障切换）。不设置则不启用。
+    ///
+    /// 注意：**不支持入站认证**，端口可达即等于开放代理，来源限制必须由防火墙承担。
+    /// 仅支持 TCP CONNECT，`UDP ASSOCIATE` 会收到 reply `0x07`。
+    pub socks5_listen: Option<String>,
+
+    #[serde(default)]
     /// SOCKS5 用户名。
     ///
     /// 仅当同时配置了 `socks5_password` 时才会启用用户名/密码认证。
@@ -1108,6 +1119,7 @@ impl Config {
             );
         }
 
+        let mut pf_binds = Vec::with_capacity(self.port_forward.len());
         for pf in &self.port_forward {
             let bind: SocketAddr = pf
                 .bind
@@ -1124,6 +1136,36 @@ impl Config {
                     bind,
                     self.listen
                 );
+            }
+            pf_binds.push(bind);
+        }
+
+        // socks5 入站是普通监听 socket（不带 IP_TRANSPARENT），与 tproxy / port_forward
+        // 争抢同一端口时同样会 bind 失败，启动前静态拦掉。
+        if let Some(ref socks5_listen) = self.socks5_listen {
+            let (socks5_ip, socks5_port) =
+                parse_listen_addr(socks5_listen).context("invalid socks5_listen address")?;
+            if is_ipv4_mapped_v6(socks5_ip) {
+                bail!(
+                    "socks5_listen address '{}' uses an IPv4-mapped IPv6 address",
+                    socks5_listen
+                );
+            }
+            if socks5_port == listen_port && listen_and_bind_conflict(listen_ip, socks5_ip) {
+                bail!(
+                    "socks5_listen {} conflicts with tproxy listen address {}",
+                    socks5_listen,
+                    self.listen
+                );
+            }
+            for bind in &pf_binds {
+                if bind.port() == socks5_port && listen_and_bind_conflict(socks5_ip, bind.ip()) {
+                    bail!(
+                        "socks5_listen {} conflicts with port-forward bind {}",
+                        socks5_listen,
+                        bind
+                    );
+                }
             }
         }
 
@@ -1238,6 +1280,7 @@ mod tests {
         Config {
             listen: "[::]:10810".into(),
             udp: true,
+            socks5_listen: None,
             socks5_user: None,
             socks5_password: None,
             fwmark: 2,
@@ -1515,6 +1558,83 @@ addr = "127.0.0.1:1080"
             ..minimal_config()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    fn config_with_upstream() -> Config {
+        Config {
+            upstream: vec![UpstreamConfig {
+                id: "x".into(),
+                alias: None,
+                addr: "127.0.0.1:1080".parse().unwrap(),
+                groups: None,
+                gain: default_gain(),
+            }],
+            ..minimal_config()
+        }
+    }
+
+    #[test]
+    fn socks5_listen_absent_by_default() {
+        let toml = "[[upstream]]\nid = \"test\"\naddr = \"127.0.0.1:1080\"";
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert!(cfg.socks5_listen.is_none());
+    }
+
+    #[test]
+    fn socks5_listen_is_parsed() {
+        let cfg = Config {
+            socks5_listen: Some("0.0.0.0:1080".into()),
+            ..config_with_upstream()
+        };
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn socks5_listen_rejects_invalid_address() {
+        let cfg = Config {
+            socks5_listen: Some("not_an_addr".into()),
+            ..config_with_upstream()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn socks5_listen_conflicts_with_tproxy_listen() {
+        let cfg = Config {
+            listen: "0.0.0.0:12345".into(),
+            socks5_listen: Some("0.0.0.0:12345".into()),
+            ..config_with_upstream()
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("socks5_listen"), "{err}");
+    }
+
+    #[test]
+    fn socks5_listen_allows_same_port_on_disjoint_family() {
+        // IPv4 tproxy 监听 + IPv6 socks5 入站：同端口但不重叠。
+        let cfg = Config {
+            listen: "0.0.0.0:12345".into(),
+            socks5_listen: Some("[::1]:12345".into()),
+            ..config_with_upstream()
+        };
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn socks5_listen_conflicts_with_port_forward_bind() {
+        let cfg = Config {
+            listen: "[::]:10810".into(),
+            socks5_listen: Some("0.0.0.0:12346".into()),
+            port_forward: vec![PortForward {
+                name: None,
+                bind: "0.0.0.0:12346".into(),
+                remote: "8.8.8.8:53".into(),
+                network: PortForwardProto::Both,
+            }],
+            ..config_with_upstream()
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("socks5_listen"), "{err}");
     }
 
     #[test]

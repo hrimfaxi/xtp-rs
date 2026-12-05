@@ -26,7 +26,7 @@ use crate::socket_factory::{
     bind_port_forward_udp_listener, bind_tcp_listener, create_tproxy_tcp_listeners,
     create_tproxy_udp_sockets,
 };
-use crate::tcp::{run_tcp_port_forward, tcp_accept_loop};
+use crate::tcp::{run_socks5_in_accept_loop, run_tcp_port_forward, tcp_accept_loop};
 use crate::udp::{UdpRuntime, run_udp_gc_loop, run_udp_loop, run_udp_port_forward};
 use crate::upstream::{
     Upstream, UpstreamSet, run_health_check_task, run_relative_score_task, run_score_printer,
@@ -299,6 +299,7 @@ pub struct AppState {
     pub tcp_listeners: TaskGuard,
     pub udp_listeners: TaskGuard,
     pub port_forwards: TaskGuard,
+    pub socks5_in_listeners: TaskGuard,
     pub upstream_scores: TaskGuard,
     pub tcp_handlers: TaskGuard,
     pub health_check: TaskGuard,
@@ -514,60 +515,79 @@ impl AppState {
         }
     }
 
-    /// 判断目标 IP 是否应直连。
+    /// 仅凭代理模式做出的直连预判（Global → 代理，Bypass → 直连，Smart → 无法决定）。
     ///
-    /// 当前运行时模式通过全局 `PROXY_MODE` 获取，
-    /// 在 Global/Bypass 模式下直接短路返回，否则进入智能规则匹配。
-    /// 注意：该方法依赖进程级全局状态，测试时需注意模式隔离。
-    pub fn should_direct(&self, ip: IpAddr, domain: Option<&str>) -> bool {
-        let mode = ProxyMode::from_u8(self.runtime.proxy_mode.load(Ordering::Relaxed));
-        match mode {
-            ProxyMode::Global => {
-                debug!(%ip, "force proxy (global mode)");
-                return false;
-            }
-            ProxyMode::Bypass => {
-                debug!(%ip, "force direct (bypass mode)");
-                return true;
-            }
-            ProxyMode::Smart => {}
+    /// `should_direct` 与 `domain_direct_verdict` 共用这一处：两份各自 match 模式时，
+    /// 将来新增模式只改一处就会让 tproxy 路径与 socks5 域名路径分叉。
+    fn mode_verdict(&self) -> Option<bool> {
+        match ProxyMode::from_u8(self.runtime.proxy_mode.load(Ordering::Relaxed)) {
+            ProxyMode::Global => Some(false),
+            ProxyMode::Bypass => Some(true),
+            ProxyMode::Smart => None,
+        }
+    }
+
+    /// 仅凭模式与域名规则做出的直连预判。
+    ///
+    /// 返回 `Some(true)` 表示直连、`Some(false)` 表示代理、`None` 表示域名规则
+    /// 无法决定（还需要目标 IP 才能继续判）。
+    ///
+    /// socks5 入站的域名目标（ATYP=0x03）先用它决定要不要做本地 DNS 解析：
+    /// 只有 `None` 才需要解析。域名规则永不写缓存，因此这里也不碰缓存。
+    pub fn domain_direct_verdict(&self, domain: &str) -> Option<bool> {
+        if let Some(verdict) = self.mode_verdict() {
+            debug!(%domain, verdict, "force by proxy mode");
+            return Some(verdict);
         }
 
-        // 关掉缓存时（ttl=0 或 route_cache_max=0）连 map 都不碰：两者都是"不
-        // 缓存"的意思，让读写路径直接短路，不必靠 insert 里的满了判断兜住。
-        let cache_active = !self.route_cache_ttl.is_zero() && self.config.route_cache_max > 0;
-
-        // 域名规则：force_socks5_domains > force_direct_domains > geosite
-        // 不经过 cache，每次请求都完整执行
-
-        if let Some(domain) = domain {
-            let canonical = canonical_domain(domain);
-            if self.force_socks5_domains.matches_canonical(&canonical) {
-                debug!(%domain, "force proxy (force_socks5_domains)");
-                return false;
-            }
-            if self.force_direct_domains.matches_canonical(&canonical) {
-                debug!(%domain, "force direct (force_direct_domains)");
-                return true;
-            }
+        let canonical = canonical_domain(domain);
+        if self.force_socks5_domains.matches_canonical(&canonical) {
+            debug!(%domain, "force proxy (force_socks5_domains)");
+            return Some(false);
+        }
+        if self.force_direct_domains.matches_canonical(&canonical) {
+            debug!(%domain, "force direct (force_direct_domains)");
+            return Some(true);
         }
 
-        // 域名规则优先
         #[cfg(feature = "geosite")]
-        if let (Some(compiled), Some(domain)) = (&self.compiled_geosite, domain) {
+        if let Some(compiled) = &self.compiled_geosite {
             for tag in &self.config.proxy_geosite_tags {
                 if compiled_geosite_contains(compiled, tag, domain) {
                     debug!(%domain, %tag, "force proxy (geosite)");
-                    return false;
+                    return Some(false);
                 }
             }
             for tag in &self.config.direct_geosite_tags {
                 if compiled_geosite_contains(compiled, tag, domain) {
                     debug!(%domain, %tag, "force direct (geosite)");
-                    return true;
+                    return Some(true);
                 }
             }
         }
+
+        None
+    }
+
+    /// 判断目标 IP 是否应直连。
+    ///
+    /// 模式取自 `self.runtime.proxy_mode`（每个 `AppState` 一份，随 generation
+    /// 原子替换），不是进程级全局：测试各自持有独立 `AppState`，改模式互不影响。
+    /// Global/Bypass 下直接短路返回，否则进入智能规则匹配。
+    pub fn should_direct(&self, ip: IpAddr, domain: Option<&str>) -> bool {
+        // 有域名时，模式短路与域名规则先走 domain_direct_verdict；
+        // 没有域名时只看模式。
+        let verdict = match domain {
+            Some(domain) => self.domain_direct_verdict(domain),
+            None => self.mode_verdict(),
+        };
+        if let Some(verdict) = verdict {
+            return verdict;
+        }
+
+        // 关掉缓存时（ttl=0 或 route_cache_max=0）连 map 都不碰：两者都是"不
+        // 缓存"的意思，让读写路径直接短路，不必靠 insert 里的满了判断兜住。
+        let cache_active = !self.route_cache_ttl.is_zero() && self.config.route_cache_max > 0;
 
         // IP 规则：先查 cache（缓存 IP-only 决策），再执行显式 IP 规则
         if cache_active {
@@ -757,6 +777,7 @@ impl AppState {
         ok &= self.tcp_listeners.shutdown(timeout).await;
         ok &= self.udp_listeners.shutdown(timeout).await;
         ok &= self.port_forwards.shutdown(timeout).await;
+        ok &= self.socks5_in_listeners.shutdown(timeout).await;
 
         // 2. 停 GC，避免它和 runtime shutdown 并发操作 sessions/fake_udp
         ok &= self.udp_gc.shutdown(timeout).await;
@@ -1026,6 +1047,7 @@ impl AppState {
             tcp_listeners: TaskGuard::new(),
             udp_listeners: TaskGuard::new(),
             port_forwards: TaskGuard::new(),
+            socks5_in_listeners: TaskGuard::new(),
             upstream_scores: TaskGuard::new(),
             tcp_handlers: TaskGuard::new(),
             health_check: TaskGuard::new(),
@@ -1056,6 +1078,7 @@ impl AppState {
     pub async fn spawn_all_tasks(self: &Arc<Self>) -> Result<()> {
         self.spawn_listener_tasks()?;
         self.spawn_port_forward_tasks().await?;
+        self.spawn_socks5_in_listener()?;
 
         if self.config.health_check_interval_secs > 0 {
             let state = Arc::clone(self);
@@ -1288,6 +1311,41 @@ impl AppState {
 
         Ok(())
     }
+
+    /// 启动 SOCKS5 入站监听（`socks5_listen`，未配置则不启用）。
+    ///
+    /// 普通监听 socket（不带 IP_TRANSPARENT），`reuse_addr = true` 让 SIGHUP
+    /// 热重载时新旧 generation 能在同一端口共存。
+    fn spawn_socks5_in_listener(self: &Arc<Self>) -> Result<()> {
+        let Some(ref listen) = self.config.socks5_listen else {
+            return Ok(());
+        };
+
+        let addr: SocketAddr = listen
+            .parse()
+            .with_context(|| format!("invalid socks5_listen '{listen}'"))?;
+        let listener = bind_tcp_listener(
+            addr, true,  // reuse_addr
+            false, // transparent
+            None,  // only_v6（沿用宿主 net.ipv6.bindv6only）
+            1024,  // backlog
+        )
+        .with_context(|| format!("socks5 inbound bind {addr}"))?;
+
+        info!(addr = %listener.local_addr()?, "SOCKS5 inbound (no auth) listening");
+
+        let state = Arc::clone(self);
+        self.socks5_in_listeners.spawn(|cancel| async move {
+            if let Err(e) = run_socks5_in_accept_loop(listener, state, cancel).await {
+                error!(
+                    error = format!("{:#}", e),
+                    "SOCKS5 inbound accept loop exited with error"
+                );
+            }
+        });
+
+        Ok(())
+    }
 }
 
 pub fn is_must_direct_local_ip(ip: IpAddr) -> bool {
@@ -1343,6 +1401,7 @@ impl AppState {
             tcp_listeners: TaskGuard::new(),
             udp_listeners: TaskGuard::new(),
             port_forwards: TaskGuard::new(),
+            socks5_in_listeners: TaskGuard::new(),
             upstream_scores: TaskGuard::new(),
             tcp_handlers: TaskGuard::new(),
             health_check: TaskGuard::new(),
@@ -2283,6 +2342,87 @@ addr = "127.0.0.1:1080"
         state.force_direct_domains = DomainSet::compile(&[".psn.com".to_string()]);
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
         assert!(!state.should_direct(ip, Some("store.psn.com")));
+    }
+
+    #[test]
+    fn domain_direct_verdict_reports_domain_rule_outcome() {
+        let mut state = minimal_app_state();
+        state.force_direct_domains = DomainSet::compile(&[".direct.example".to_string()]);
+        state.force_socks5_domains = DomainSet::compile(&[".proxy.example".to_string()]);
+
+        assert_eq!(state.domain_direct_verdict("a.direct.example"), Some(true));
+        assert_eq!(state.domain_direct_verdict("b.proxy.example"), Some(false));
+        // 规则无法决定时返回 None：调用方据此决定要不要本地解析
+        assert_eq!(state.domain_direct_verdict("undecided.example"), None);
+    }
+
+    #[test]
+    fn domain_direct_verdict_short_circuits_by_mode() {
+        let state = minimal_app_state();
+
+        state
+            .runtime
+            .proxy_mode
+            .store(ProxyMode::Global.as_u8(), Ordering::Relaxed);
+        assert_eq!(state.domain_direct_verdict("anything.example"), Some(false));
+
+        state
+            .runtime
+            .proxy_mode
+            .store(ProxyMode::Bypass.as_u8(), Ordering::Relaxed);
+        assert_eq!(state.domain_direct_verdict("anything.example"), Some(true));
+    }
+
+    #[test]
+    fn domain_direct_verdict_ignores_ip_rules() {
+        // 域名规则决定不了，但 IP 规则本来会判直连 —— 这个函数必须仍返回 None，
+        // 否则 socks5 入站会跳过本地解析、丢掉 chnroute 这类 IP 分流。
+        let nets = parse_ip_net_list(&["1.2.3.4".to_string()]).unwrap();
+        let (v4, v6) = build_ip_tries(&nets).unwrap();
+        let mut state = minimal_app_state();
+        state.force_direct_v4 = v4;
+        state.force_direct_v6 = v6;
+
+        assert_eq!(state.domain_direct_verdict("undecided.example"), None);
+        let ip: IpAddr = "1.2.3.4".parse().unwrap();
+        assert!(state.should_direct(ip, Some("undecided.example")));
+    }
+
+    #[tokio::test]
+    async fn spawn_socks5_in_listener_binds_and_shuts_down() {
+        // 先借一个空闲端口再释放，避免与其它测试抢端口
+        let port = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+socks5_listen = "127.0.0.1:{port}"
+
+[[upstream]]
+id = "test"
+addr = "127.0.0.1:1080"
+"#
+        )));
+
+        state
+            .spawn_socks5_in_listener()
+            .expect("socks5 入站应 bind 成功");
+
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
+            .await
+            .expect("socks5 入站应在监听")
+            .expect("socks5 入站应接受连接");
+
+        assert!(
+            state
+                .socks5_in_listeners
+                .shutdown(Duration::from_secs(2))
+                .await,
+            "accept 循环应能被 shutdown 停掉"
+        );
     }
 
     #[test]

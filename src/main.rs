@@ -11,6 +11,7 @@ mod relay;
 mod sniff;
 mod socket_factory;
 mod socks5;
+mod socks5_in;
 mod state;
 mod tcp;
 mod udp;

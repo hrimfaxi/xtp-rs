@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
@@ -38,6 +38,10 @@ async fn try_connect_socks5_group(
     if let Some(id) = exclude {
         failed.insert(id.to_string());
     }
+    // 组内全失败时，如果其中至少有一次是"代理到目标"级别的拒绝，就把那条错误
+    // 抛出去而不是笼统的 "all upstreams failed"：SOCKS5 入站要靠它决定回哪个
+    // REP（0x05 connection refused 等），否则客户端只能看到笼统的 0x01。
+    let mut last_target_error: Option<anyhow::Error> = None;
 
     loop {
         let up = if failed.is_empty() {
@@ -52,7 +56,10 @@ async fn try_connect_socks5_group(
             Some(u) => u,
             None => {
                 if group == "default" {
-                    bail!("all upstreams in default group failed");
+                    return Err(match last_target_error {
+                        Some(e) => e,
+                        None => anyhow!("all upstreams in default group failed"),
+                    });
                 } else {
                     warn!(
                         "all upstreams in group '{}' failed, fallback to default",
@@ -77,17 +84,20 @@ async fn try_connect_socks5_group(
         {
             Ok(s) => return Ok((s, up)),
             Err(e) => {
+                let target_level = is_target_level_error(&e);
                 warn!(
                     upstream_id = %up.id,
                     upstream_alias = %up.alias_label(),
                     error = format!("{:#}", e),
-                    target_level = is_target_level_error(&e),
+                    target_level = target_level,
                     "upstream connect failed"
                 );
                 // 目标级拒绝只影响本次请求：failed 集合已把该上游排除，下一轮换
                 // 一条再试；把整条上游冷却 60 秒会连带影响同组其他目标。
-                if !is_target_level_error(&e) {
+                if !target_level {
                     up.penalize();
+                } else {
+                    last_target_error = Some(e);
                 }
                 failed.insert(up.id.clone());
             }
@@ -100,6 +110,16 @@ async fn try_connect_socks5_group(
 fn is_target_level_error(e: &anyhow::Error) -> bool {
     e.downcast_ref::<crate::socks5::Socks5ReplyError>()
         .is_some_and(|reply| reply.is_target_level())
+}
+
+/// 建连超时错误。
+///
+/// 底层是 `ETIMEDOUT` 而不是纯文本：`socks5_in::rep_code_for` 靠 `raw_os_error`
+/// 决定回哪个 REP，纯文本只能退化成 `0x01` general failure。`what` 作为上下文
+/// 区分是直连超时还是上游 SOCKS5 超时 —— anyhow 的 `downcast_ref` 会穿过 context
+/// 找到底层的 `io::Error`，所以两者兼得。
+fn connect_timeout_error(what: &'static str) -> anyhow::Error {
+    anyhow::Error::from(std::io::Error::from_raw_os_error(libc::ETIMEDOUT)).context(what)
 }
 
 pub fn decide_tcp_upstream_target(
@@ -147,7 +167,7 @@ pub async fn connect_tcp_upstream(
                 ),
             )
             .await
-            .map_err(|_| anyhow!("SOCKS5 connect timeout"))?
+            .map_err(|_| connect_timeout_error("SOCKS5 connect timeout"))?
         }
         TcpUpstreamTarget::Socks5Domain { host, port } => {
             debug!(host = %host, port = port, "proxy connect by hostname");
@@ -162,7 +182,7 @@ pub async fn connect_tcp_upstream(
                 ),
             )
             .await
-            .map_err(|_| anyhow!("SOCKS5 connect timeout"))?
+            .map_err(|_| connect_timeout_error("SOCKS5 connect timeout"))?
         }
     }
 }
@@ -293,68 +313,85 @@ async fn pick_and_connect(
     Ok((s, up))
 }
 
-pub async fn handle_tcp_connection(
-    mut client: TcpStream,
+/// 已建好的一条上游连接，以及选中它的 upstream（直连时为 `None`）。
+pub struct TcpConnection {
+    pub upstream: TcpStream,
+    pub up: Option<Arc<Upstream>>,
+}
+
+/// 路由决策 + 建连（含 upstream 缓存回写），不含 relay。
+///
+/// 拆出来是为了让 SOCKS5 入站在「建连成功」与「开始 relay」之间插入自己的
+/// 成功回复 —— SOCKS5 要求 REP 反映建连结果，不能提前回。
+///
+/// - `domain_hint`：调用方已知目标域名（SOCKS5 入站 ATYP=0x03）时直接采用，
+///   跳过 sniff；域名规则照常参与判定。
+/// - `direct_override`：调用方已把直连结论定死，跳过 `should_direct`。
+///   socks5 入站对**每条**请求都会传（IP 目标由 `should_direct` 预先算好，
+///   域名目标由域名规则或解析结果决定）—— 客户端在拿到 REP 前不发数据，
+///   嗅探必然白等，且解析失败时没有可信 IP 可喂给 IP 规则。
+pub async fn connect_tcp_target(
+    client: &TcpStream,
     client_addr: SocketAddr,
     orig_dst: SocketAddr,
-    state: Arc<AppState>,
-) -> Result<()> {
+    domain_hint: Option<&str>,
+    direct_override: Option<bool>,
+    state: &Arc<AppState>,
+) -> Result<TcpConnection> {
     let sniff_cfg = SniffConfig {
         tcp_peek_buffer_size: state.config.tcp_peek_buffer_size,
     };
 
-    // 1. 先基于 IP 判断直连（不 sniff）
-    let direct_by_ip = state.should_direct(orig_dst.ip(), None);
+    // 1. 基于 IP 判断直连（不 sniff）。调用方已给定结论时不再重算 ——
+    //    域名目标的占位 IP（0.0.0.0）跑 IP 规则只会得出错误答案。
+    let direct_by_ip = direct_override.unwrap_or_else(|| state.should_direct(orig_dst.ip(), None));
 
     // 2. 判断是否需要 sniff 域名
     let need_sniff_for_geosite = state.need_geosite_sniff();
     let need_sniff_for_upstream = state.need_upstream_domain_sniff(client_addr.ip());
 
-    // 1a. 仅当确定不需要 sniff 时，才走 fast-path 直连
-    if direct_by_ip && !need_sniff_for_geosite && !need_sniff_for_upstream {
-        let target = decide_tcp_upstream_target(orig_dst, true, None);
-        if let TcpUpstreamTarget::Direct(target_addr) = target {
-            let timeout = std::time::Duration::from_secs(state.config.connect_timeout_secs);
-            let mut upstream = tokio::time::timeout(
-                timeout,
-                direct_connect(target_addr, state.config.fwmark, state.config.tcp_nodelay),
-            )
-            .await
-            .map_err(|_| anyhow!("direct connect timeout"))??;
-            return relay_tcp(
-                &mut client,
-                &mut upstream,
-                state.config.splice,
-                half_close_grace(state.config.half_close_timeout),
-                orig_dst,
-                None,
-                Instant::now(),
-            )
-            .await;
+    // 3. 域名：已知则直接用；否则按需嗅探
+    let domain: Option<String> = match (domain_hint, direct_override) {
+        (Some(hint), _) => Some(hint.to_string()),
+        (None, Some(_)) => None,
+        (None, None) => {
+            // 仅当确定不需要 sniff 时，才走 fast-path 直连
+            if direct_by_ip && !need_sniff_for_geosite && !need_sniff_for_upstream {
+                let target = decide_tcp_upstream_target(orig_dst, true, None);
+                if let TcpUpstreamTarget::Direct(target_addr) = target {
+                    let timeout = std::time::Duration::from_secs(state.config.connect_timeout_secs);
+                    let upstream = tokio::time::timeout(
+                        timeout,
+                        direct_connect(target_addr, state.config.fwmark, state.config.tcp_nodelay),
+                    )
+                    .await
+                    .map_err(|_| connect_timeout_error("direct connect timeout"))??;
+                    return Ok(TcpConnection { upstream, up: None });
+                }
+            }
+
+            // 只有以下情况才 sniff：
+            // - geosite 需要域名辅助决策（无论直连还是代理）
+            // - 或：IP 判断为代理，且 client_domain_routes 需要域名选 upstream
+            if need_sniff_for_geosite || (!direct_by_ip && need_sniff_for_upstream) {
+                sniff_domain(client, orig_dst, &state.sniffers, &sniff_cfg).await
+            } else {
+                None
+            }
         }
-    }
+    };
 
-    // 只有以下情况才 sniff：
-    // - geosite 需要域名辅助决策（无论直连还是代理）
-    // - 或：IP 判断为代理，且 client_domain_routes 需要域名选 upstream
-    let domain: Option<String> =
-        if need_sniff_for_geosite || (!direct_by_ip && need_sniff_for_upstream) {
-            sniff_domain(&client, orig_dst, &state.sniffers, &sniff_cfg).await
-        } else {
-            None
-        };
-
-    // 3. 最终直连判断（使用域名，如果有 geosite）
-    let direct = if need_sniff_for_geosite {
-        state.should_direct(orig_dst.ip(), domain.as_deref())
-    } else {
-        direct_by_ip
+    // 4. 最终直连判断
+    let direct = match direct_override {
+        Some(forced) => forced,
+        None if need_sniff_for_geosite => state.should_direct(orig_dst.ip(), domain.as_deref()),
+        None => direct_by_ip,
     };
 
     let target = decide_tcp_upstream_target(orig_dst, direct, domain.as_deref());
 
-    // 4. 代理路径上选 upstream 分组
-    let (mut upstream, up, use_cache, cache_hit) = match target {
+    // 5. 代理路径上选 upstream 分组
+    let (upstream, up, use_cache, cache_hit) = match target {
         TcpUpstreamTarget::Direct(target_addr) => {
             let timeout = std::time::Duration::from_secs(state.config.connect_timeout_secs);
             let s = tokio::time::timeout(
@@ -362,7 +399,7 @@ pub async fn handle_tcp_connection(
                 direct_connect(target_addr, state.config.fwmark, state.config.tcp_nodelay),
             )
             .await
-            .map_err(|_| anyhow!("direct connect timeout"))??;
+            .map_err(|_| connect_timeout_error("direct connect timeout"))??;
             (s, None, false, false)
         }
         _ => {
@@ -424,7 +461,7 @@ pub async fn handle_tcp_connection(
                         }
                         let (s, up) = pick_and_connect(
                             &target,
-                            &state,
+                            state,
                             &client_addr,
                             orig_dst,
                             domain.as_deref(),
@@ -438,7 +475,7 @@ pub async fn handle_tcp_connection(
             } else {
                 let (s, up) = pick_and_connect(
                     &target,
-                    &state,
+                    state,
                     &client_addr,
                     orig_dst,
                     domain.as_deref(),
@@ -461,33 +498,48 @@ pub async fn handle_tcp_connection(
         state.cache_upstream(client_addr.ip(), orig_dst.ip(), domain.as_deref(), up);
     }
 
+    Ok(TcpConnection { upstream, up })
+}
+
+/// 打分登记 + relay。连接生命周期与计分的绑定都在这里。
+pub async fn relay_established(
+    client: &mut TcpStream,
+    upstream: &mut TcpStream,
+    up: Option<&Arc<Upstream>>,
+    orig_dst: SocketAddr,
+    state: &Arc<AppState>,
+) -> Result<()> {
     let relay_start = Instant::now();
-    if let Some(ref up) = up {
-        let token = up.track(upstream.as_raw_fd());
-        let result = relay_tcp(
-            &mut client,
-            &mut upstream,
-            state.config.splice,
-            half_close_grace(state.config.half_close_timeout),
-            orig_dst,
-            Some(up),
-            relay_start,
-        )
-        .await;
-        drop(token);
-        result
-    } else {
-        relay_tcp(
-            &mut client,
-            &mut upstream,
-            state.config.splice,
-            half_close_grace(state.config.half_close_timeout),
-            orig_dst,
-            None,
-            relay_start,
-        )
-        .await
-    }
+    // `_token` 绑定到函数作用域末尾才 drop，因此活跃连接计数覆盖整段 relay，
+    // 与原先两条分支各自 drop 的时序一致。
+    let _token = up.map(|up| up.track(upstream.as_raw_fd()));
+    relay_tcp(
+        client,
+        upstream,
+        state.config.splice,
+        half_close_grace(state.config.half_close_timeout),
+        orig_dst,
+        up.map(Arc::as_ref),
+        relay_start,
+    )
+    .await
+}
+
+pub async fn handle_tcp_connection(
+    mut client: TcpStream,
+    client_addr: SocketAddr,
+    orig_dst: SocketAddr,
+    state: Arc<AppState>,
+) -> Result<()> {
+    let mut conn = connect_tcp_target(&client, client_addr, orig_dst, None, None, &state).await?;
+    relay_established(
+        &mut client,
+        &mut conn.upstream,
+        conn.up.as_ref(),
+        orig_dst,
+        &state,
+    )
+    .await
 }
 
 /// accept 返回的错误是否属于「队列里那条连接自己失败」，可以立刻重试。
@@ -512,6 +564,44 @@ fn accept_retry_immediately(e: &std::io::Error) -> bool {
                 | libc::ENETUNREACH
         )
     )
+}
+
+/// accept 一条连接；失败按错误性质重试或退避，返回 `None` 表示这一轮没拿到连接。
+///
+/// 一次 accept 错误（典型是客户端在 accept 前 RST 的 ECONNABORTED）不能打死
+/// listener：普通监听一旦退出就不会自己回来，该端口从此永久失效。
+///
+/// 瞬态错误（RST、上游/路由抖动）是高并发下的常态，降为 debug 免得刷屏；
+/// 需要退避的资源耗尽与致命错误才是要人看见的。
+///
+/// port-forward 与 socks5 入站共用这一份，避免修了一处漏掉另一处。
+async fn accept_with_backoff(
+    listener: &TcpListener,
+    listen_addr: SocketAddr,
+    kind: &'static str,
+) -> Option<(TcpStream, SocketAddr)> {
+    match listener.accept().await {
+        Ok(v) => Some(v),
+        Err(e) => {
+            if accept_retry_immediately(&e) {
+                debug!(
+                    listen_addr = %listen_addr,
+                    kind,
+                    error = format!("{:#}", e),
+                    "accept failed, retrying"
+                );
+            } else {
+                warn!(
+                    listen_addr = %listen_addr,
+                    kind,
+                    error = format!("{:#}", e),
+                    "accept failed, backing off"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            None
+        }
+    }
 }
 
 pub async fn run_tcp_port_forward(
@@ -539,33 +629,9 @@ pub async fn run_tcp_port_forward(
                 );
                 break;
             }
-            res = listener.accept() => {
-                // 一次 accept 错误（典型是客户端在 accept 前 RST 的 ECONNABORTED）不能打死
-                // 这个 listener：端口转发监听一旦退出就不会自己回来，该端口从此永久失效。
-                let (mut client, peer_addr) = match res {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let immediate = accept_retry_immediately(&e);
-                        // 瞬态错误（RST、上游/路由抖动）是高并发下的常态，降为 debug 免得刷屏；
-                        // 需要退避的资源耗尽与致命错误才是要人看见的。
-                        if immediate {
-                            debug!(
-                                listen_addr = %listen_addr,
-                                remote = %remote,
-                                error = format!("{:#}", e),
-                                "port-forward TCP accept failed, retrying"
-                            );
-                        } else {
-                            warn!(
-                                listen_addr = %listen_addr,
-                                remote = %remote,
-                                error = format!("{:#}", e),
-                                "port-forward TCP accept failed, backing off"
-                            );
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
-                        continue;
-                    }
+            accepted = accept_with_backoff(&listener, listen_addr, "port-forward TCP") => {
+                let Some((mut client, peer_addr)) = accepted else {
+                    continue;
                 };
                 // 回程方向（上游 -> 客户端）；accept 循环里丢弃错误：为一个
                 // socket 选项拒绝连接（或打断整个循环）比付这段延迟更糟。
@@ -664,6 +730,68 @@ pub async fn run_tcp_port_forward(
     Ok(())
 }
 
+/// SOCKS5 入站的 accept 循环。
+///
+/// 与 [`run_tcp_port_forward`] 同构（普通监听 socket、accept 错误分类与退避一致、
+/// 每连接一个 `tcp_handlers` 任务），区别只在每条连接先做 SOCKS5 握手、再按
+/// 客户端声明的目标走完整的路由与上游选择逻辑。
+pub async fn run_socks5_in_accept_loop(
+    listener: TcpListener,
+    state: Arc<AppState>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let listen_addr = listener.local_addr()?;
+    info!(listen_addr = %listen_addr, "SOCKS5 inbound accept loop started");
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                info!(listen_addr = %listen_addr, "SOCKS5 inbound shutting down");
+                break;
+            }
+            accepted = accept_with_backoff(&listener, listen_addr, "SOCKS5 inbound") => {
+                let Some((stream, peer_addr)) = accepted else {
+                    continue;
+                };
+                // 回程方向（上游 -> 客户端），同时覆盖 SOCKS5 握手期的回复：
+                // 问候回复与 REP 都是几字节的小写，Nagle 会把它们压到对端
+                // delayed-ACK 之后才发。accept 循环里丢弃错误，理由同 port-forward。
+                if state.config.tcp_nodelay {
+                    let _ = stream.set_nodelay(true);
+                }
+                let state_for_task = state.clone();
+                state.tcp_handlers.spawn(|cancel| async move {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            debug!(peer = %peer_addr, "SOCKS5 inbound handler cancelled");
+                        }
+                        _ = async {
+                            if let Err(e) =
+                                crate::socks5_in::handle_socks5_in_connection(
+                                    stream,
+                                    peer_addr,
+                                    state_for_task,
+                                )
+                                .await
+                            {
+                                debug!(
+                                    peer = %peer_addr,
+                                    error = format!("{:#}", e),
+                                    "SOCKS5 inbound connection error"
+                                );
+                            }
+                        } => {}
+                    }
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub async fn tcp_accept_loop(
     listener: TcpListener,
     state: Arc<AppState>,
@@ -735,6 +863,8 @@ pub async fn tcp_accept_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::ProxyMode;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn accept_error_is_classified_transient_or_persistent() {
@@ -848,6 +978,23 @@ mod tests {
         addr
     }
 
+    /// 同上，并把收到的 CONNECT 目标（`"host:port"`）记下来。
+    async fn spawn_recording_fake_socks5() -> (SocketAddr, Arc<std::sync::Mutex<Option<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(std::sync::Mutex::new(None));
+        let sink = Arc::clone(&recorded);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let sink = Arc::clone(&sink);
+                tokio::spawn(async move {
+                    let _ = serve_fake_socks5_recording(&mut sock, Some(sink.as_ref())).await;
+                });
+            }
+        });
+        (addr, recorded)
+    }
+
     /// 同上，并统计被拨号次数：用于验证"缓存命中不再拨号已避让的上游"。
     async fn spawn_counting_fake_socks5() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -910,6 +1057,14 @@ mod tests {
     }
 
     async fn serve_fake_socks5(sock: &mut TcpStream) -> std::io::Result<()> {
+        serve_fake_socks5_recording(sock, None).await
+    }
+
+    /// 同 `serve_fake_socks5`，可把收到的 CONNECT 目标记下来（形如 `"host:port"`）。
+    async fn serve_fake_socks5_recording(
+        sock: &mut TcpStream,
+        record: Option<&std::sync::Mutex<Option<String>>>,
+    ) -> std::io::Result<()> {
         // 握手：VER NMETHODS METHODS...
         let mut head = [0u8; 2];
         sock.read_exact(&mut head).await?;
@@ -920,22 +1075,43 @@ mod tests {
         // 请求：VER CMD RSV ATYP ADDR PORT
         let mut req = [0u8; 4];
         sock.read_exact(&mut req).await?;
-        match req[3] {
+        let target = match req[3] {
             0x01 => {
                 let mut rest = [0u8; 6]; // IPv4 + port
                 sock.read_exact(&mut rest).await?;
+                format!(
+                    "{}.{}.{}.{}:{}",
+                    rest[0],
+                    rest[1],
+                    rest[2],
+                    rest[3],
+                    u16::from_be_bytes([rest[4], rest[5]])
+                )
             }
             0x04 => {
                 let mut rest = [0u8; 18]; // IPv6 + port
                 sock.read_exact(&mut rest).await?;
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&rest[..16]);
+                format!(
+                    "[{}]:{}",
+                    std::net::Ipv6Addr::from(octets),
+                    u16::from_be_bytes([rest[16], rest[17]])
+                )
             }
             0x03 => {
                 let mut len = [0u8; 1];
                 sock.read_exact(&mut len).await?;
                 let mut rest = vec![0u8; len[0] as usize + 2];
                 sock.read_exact(&mut rest).await?;
+                let host = String::from_utf8_lossy(&rest[..len[0] as usize]).to_string();
+                let port = u16::from_be_bytes([rest[len[0] as usize], rest[len[0] as usize + 1]]);
+                format!("{host}:{port}")
             }
             _ => return Ok(()),
+        };
+        if let Some(record) = record {
+            *record.lock().unwrap() = Some(target);
         }
         sock.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await?;
@@ -948,6 +1124,419 @@ mod tests {
             }
             sock.write_all(&buf[..n]).await?;
         }
+    }
+
+    /// 以 SOCKS5 客户端身份连入 `listen_addr`，完成 no-auth 握手并发出 CONNECT。
+    ///
+    /// 返回 (连接, REP 前 4 字节)；调用方接着读 BND 剩余部分与载荷。
+    async fn socks5_client_connect(
+        listen_addr: SocketAddr,
+        atyp_payload: &[u8],
+    ) -> (TcpStream, [u8; 4]) {
+        let mut client = TcpStream::connect(listen_addr).await.unwrap();
+        client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut sel = [0u8; 2];
+        client.read_exact(&mut sel).await.unwrap();
+        assert_eq!(sel, [0x05, 0x00], "服务端应选择 no-auth");
+
+        client.write_all(atyp_payload).await.unwrap();
+        let mut rep = [0u8; 4];
+        client.read_exact(&mut rep).await.unwrap();
+        (client, rep)
+    }
+
+    /// 起一个真实 socks5 入站 accept 循环，返回 (监听地址, 取消令牌, 任务句柄)。
+    fn spawn_socks5_inbound(
+        state: Arc<AppState>,
+    ) -> (
+        SocketAddr,
+        CancellationToken,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let listener = TcpListener::from_std(listener).unwrap();
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(run_socks5_in_accept_loop(listener, state, cancel.clone()));
+        (addr, cancel, handle)
+    }
+
+    #[tokio::test]
+    async fn socks5_inbound_forwards_domain_target_to_upstream() {
+        let (upstream_addr, recorded) = spawn_recording_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+# 命中域名规则 → 判为代理，不做本地解析（测试不依赖真实 DNS）
+force_socks5_domains = [".example.com"]
+
+[[upstream]]
+id = "u1"
+addr = "{upstream_addr}"
+"#
+        )));
+        let (listen_addr, cancel, handle) = spawn_socks5_inbound(Arc::clone(&state));
+
+        // ATYP=0x03, host="example.com", port=80
+        let mut req = vec![0x05, 0x01, 0x00, 0x03, 11];
+        req.extend_from_slice(b"example.com");
+        req.extend_from_slice(&80u16.to_be_bytes());
+
+        let (mut client, rep) = tokio::time::timeout(
+            Duration::from_secs(5),
+            socks5_client_connect(listen_addr, &req),
+        )
+        .await
+        .expect("SOCKS5 入站握手超时");
+        assert_eq!(rep, [0x05, 0x00, 0x00, 0x01], "REP 应为成功");
+        let mut bnd = [0u8; 6];
+        client.read_exact(&mut bnd).await.unwrap();
+
+        client.write_all(b"ping").await.unwrap();
+        let mut echo = [0u8; 4];
+        client.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping", "载荷应经假 SOCKS5 上游回显");
+
+        // 上游必须收到域名形式（ATYP=0x03），而不是解析后的 IP
+        assert_eq!(
+            recorded.lock().unwrap().as_deref(),
+            Some("example.com:80"),
+            "上游应收到客户端声明的域名"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn socks5_inbound_rejects_loopback_target() {
+        // 环回/未指定地址必须拒绝：tproxy 路径看不到这类目标（内核不转发 LAN 发往
+        // 127/8 的包），但 SOCKS5 客户端可以直接指定，不拦就等于把路由器上所有
+        // 只监听环回的管理接口开放给 LAN。
+        let (upstream_addr, recorded) = spawn_recording_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+direct_local_ip = true
+
+[[upstream]]
+id = "u1"
+addr = "{upstream_addr}"
+"#
+        )));
+        let (listen_addr, cancel, handle) = spawn_socks5_inbound(Arc::clone(&state));
+
+        let mut v4_loop = vec![0x05, 0x01, 0x00, 0x01];
+        v4_loop.extend_from_slice(&[127, 0, 0, 1]);
+        v4_loop.extend_from_slice(&80u16.to_be_bytes());
+
+        let mut v6_loop = vec![0x05, 0x01, 0x00, 0x04];
+        v6_loop.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+        v6_loop.extend_from_slice(&80u16.to_be_bytes());
+
+        let mut v4_unspec = vec![0x05, 0x01, 0x00, 0x01];
+        v4_unspec.extend_from_slice(&[0, 0, 0, 0]);
+        v4_unspec.extend_from_slice(&80u16.to_be_bytes());
+
+        for (name, payload) in [
+            ("ipv4 loopback", v4_loop),
+            ("ipv6 loopback", v6_loop),
+            ("ipv4 unspecified", v4_unspec),
+        ] {
+            let (_client, rep) = tokio::time::timeout(
+                Duration::from_secs(5),
+                socks5_client_connect(listen_addr, &payload),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{name}: 握手超时"));
+            assert_eq!(
+                rep,
+                [0x05, 0x02, 0x00, 0x01],
+                "{name}: 应回 0x02 not allowed"
+            );
+        }
+
+        // 一次都不该拨到上游
+        assert_eq!(*recorded.lock().unwrap(), None, "环回目标不得转发给上游");
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn socks5_inbound_ip_target_does_not_wait_for_sniff() {
+        // 回归：IP 目标 + 配了域名规则时，tproxy 路径会 sniff 客户端首字节。
+        // SOCKS5 客户端在拿到 REP 之前一个字节都不发，嗅探必然白等满超时。
+        let (upstream_addr, recorded) = spawn_recording_fake_socks5().await;
+        let mut st = AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+sniff_tls_sni = true
+# 只要配了域名规则，need_geosite_sniff() 就为真 → 旧实现会去 sniff
+force_socks5_domains = [".example.com"]
+tls_sniff_timeout_ms = 5000
+
+[[upstream]]
+id = "u1"
+addr = "{upstream_addr}"
+"#
+        ));
+        // for_test 默认不建 sniffer；不注入的话 sniff_domain 会直接返回 None，
+        // 测不出回归。
+        st.sniffers = crate::sniff::build_sniffers(&st.config);
+        assert!(!st.sniffers.is_empty(), "需要至少一个 sniffer 才能复现");
+        let state = Arc::new(st);
+
+        let (listen_addr, cancel, handle) = spawn_socks5_inbound(Arc::clone(&state));
+
+        let mut req = vec![0x05, 0x01, 0x00, 0x01];
+        req.extend_from_slice(&[1, 2, 3, 4]);
+        req.extend_from_slice(&80u16.to_be_bytes());
+
+        let started = Instant::now();
+        let (_client, rep) = tokio::time::timeout(
+            Duration::from_secs(5),
+            socks5_client_connect(listen_addr, &req),
+        )
+        .await
+        .expect("SOCKS5 入站握手超时");
+        let elapsed = started.elapsed();
+
+        assert_eq!(rep, [0x05, 0x00, 0x00, 0x01], "REP 应为成功");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "IP 目标不应等待嗅探超时，实际耗时 {elapsed:?}"
+        );
+        assert_eq!(
+            recorded.lock().unwrap().as_deref(),
+            Some("1.2.3.4:80"),
+            "上游应收到 IPv4 形式的目标"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn socks5_inbound_rejects_loopback_names_in_global_mode() {
+        // 环回目标一律回 0x02，不能"改走代理"：上游很可能就在本机（配置模板
+        // 就是 127.0.0.1:20808），它按"私有地址直连"再解析一次，照样打到
+        // 路由器环回 —— 等于没拦。
+        let (upstream_addr, recorded) = spawn_recording_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+direct_local_ip = true
+
+[[upstream]]
+id = "u1"
+addr = "{upstream_addr}"
+"#
+        )));
+        // 切到 Global 模式：任何域名都会被直接判代理、不做本地解析，因此只有
+        // 名字判定排在 domain_direct_verdict 之前才能拦住。Smart 模式下解析也
+        // 能兜住，测不出顺序。
+        state
+            .runtime
+            .proxy_mode
+            .store(ProxyMode::Global.as_u8(), Ordering::Relaxed);
+
+        let (listen_addr, cancel, handle) = spawn_socks5_inbound(Arc::clone(&state));
+
+        // localhost 系列覆盖名字判定（大小写、末尾点、子域）；写成域名字符串的
+        // IP 会被 read_request 转成 IP 目标，走 IP 路径的 0x02。
+        for host in [
+            "localhost",
+            "LOCALHOST",
+            "localhost.",
+            "x.localhost",
+            "127.0.0.1",
+            "::1",
+            "0.0.0.0",
+        ] {
+            let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+            req.extend_from_slice(host.as_bytes());
+            req.extend_from_slice(&80u16.to_be_bytes());
+
+            let (_client, rep) = tokio::time::timeout(
+                Duration::from_secs(5),
+                socks5_client_connect(listen_addr, &req),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{host}: 握手超时"));
+            assert_eq!(
+                rep,
+                [0x05, 0x02, 0x00, 0x01],
+                "{host}: 应回 0x02 not allowed"
+            );
+        }
+
+        assert_eq!(*recorded.lock().unwrap(), None, "环回目标不得转发给上游");
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn socks5_inbound_takes_direct_path_when_rules_say_direct() {
+        // direct_override = Some(true) 是每条请求都会走的新逻辑。若它被忽略，
+        // 本该直连的流量会静默改走上游 —— 用"上游一次都没被拨号"来锁住。
+        // 192.0.2.1 是 RFC 5737 的文档地址，永远不会应答，配合 1 秒超时。
+        let (upstream_addr, recorded) = spawn_recording_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+connect_timeout_secs = 1
+force_direct_ips = ["192.0.2.1"]
+
+[[upstream]]
+id = "u1"
+addr = "{upstream_addr}"
+"#
+        )));
+        let (listen_addr, cancel, handle) = spawn_socks5_inbound(Arc::clone(&state));
+
+        let mut req = vec![0x05, 0x01, 0x00, 0x01];
+        req.extend_from_slice(&[192, 0, 2, 1]);
+        req.extend_from_slice(&80u16.to_be_bytes());
+
+        let (_client, rep) = tokio::time::timeout(
+            Duration::from_secs(10),
+            socks5_client_connect(listen_addr, &req),
+        )
+        .await
+        .expect("SOCKS5 入站握手超时");
+
+        // 不断言 REP 是失败码：本机路由可能被沙箱/中间盒拦成"成功"，那与本用例
+        // 无关。要锁的是"走了直连分支"——上游一次都不该被拨号。
+        assert_eq!(rep[0], 0x05, "REP 版本字节应为 0x05");
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            None,
+            "force_direct_ips 命中时必须直连，不得改走上游"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn socks5_inbound_proxies_domain_when_resolve_fails() {
+        // .invalid 是 RFC 6761 保留名，永远解析不出来。解析失败必须钉成代理，
+        // 而不是拿 unspecified 占位 IP 去跑 IP 规则（那会直连 0.0.0.0）。
+        let (upstream_addr, recorded) = spawn_recording_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+direct_local_ip = true
+
+[[upstream]]
+id = "u1"
+addr = "{upstream_addr}"
+"#
+        )));
+        let (listen_addr, cancel, handle) = spawn_socks5_inbound(Arc::clone(&state));
+
+        let mut req = vec![0x05, 0x01, 0x00, 0x03, 15];
+        req.extend_from_slice(b"nothing.invalid");
+        req.extend_from_slice(&80u16.to_be_bytes());
+
+        let (_client, rep) = tokio::time::timeout(
+            Duration::from_secs(10),
+            socks5_client_connect(listen_addr, &req),
+        )
+        .await
+        .expect("SOCKS5 入站握手超时");
+        assert_eq!(rep, [0x05, 0x00, 0x00, 0x01], "REP 应为成功（走代理）");
+        assert_eq!(
+            recorded.lock().unwrap().as_deref(),
+            Some("nothing.invalid:80"),
+            "解析失败应把域名交给上游，而不是直连 0.0.0.0"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn socks5_inbound_domain_rule_verdict_is_not_dropped() {
+        // force_socks5_domains 命中时必须走代理。若把结论丢掉、改用占位 IP 重算，
+        // 配合 direct_local_ip = true 会去连 0.0.0.0（即 127.0.0.1）。
+        let (upstream_addr, recorded) = spawn_recording_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+direct_local_ip = true
+force_socks5_domains = [".example.com"]
+
+[[upstream]]
+id = "u1"
+addr = "{upstream_addr}"
+"#
+        )));
+        let (listen_addr, cancel, handle) = spawn_socks5_inbound(Arc::clone(&state));
+
+        let mut req = vec![0x05, 0x01, 0x00, 0x03, 11];
+        req.extend_from_slice(b"example.com");
+        req.extend_from_slice(&80u16.to_be_bytes());
+
+        let (_client, rep) = tokio::time::timeout(
+            Duration::from_secs(5),
+            socks5_client_connect(listen_addr, &req),
+        )
+        .await
+        .expect("SOCKS5 入站握手超时");
+        assert_eq!(rep, [0x05, 0x00, 0x00, 0x01], "REP 应为成功");
+        assert_eq!(
+            recorded.lock().unwrap().as_deref(),
+            Some("example.com:80"),
+            "域名规则判代理后必须走上游，不得去连占位 IP"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn socks5_inbound_reports_target_level_rep_from_upstream() {
+        // 假上游对任何 CONNECT 都回 0x05 connection refused
+        let (upstream_addr, _hits) = spawn_refusing_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+force_socks5_ips = ["1.2.3.4"]
+
+[[upstream]]
+id = "u1"
+addr = "{upstream_addr}"
+"#
+        )));
+        let (listen_addr, cancel, handle) = spawn_socks5_inbound(Arc::clone(&state));
+
+        let mut req = vec![0x05, 0x01, 0x00, 0x01];
+        req.extend_from_slice(&[1, 2, 3, 4]);
+        req.extend_from_slice(&80u16.to_be_bytes());
+
+        let (_client, rep) = tokio::time::timeout(
+            Duration::from_secs(5),
+            socks5_client_connect(listen_addr, &req),
+        )
+        .await
+        .expect("SOCKS5 入站握手超时");
+        // 目标级拒绝要原样透传，不能退化成 0x01 general failure
+        assert_eq!(rep, [0x05, 0x05, 0x00, 0x01]);
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }
 
     #[tokio::test]
