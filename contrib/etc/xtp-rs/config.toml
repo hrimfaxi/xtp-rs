@@ -25,9 +25,15 @@ udp = true
 # 相同的分流与上游选择逻辑（smart/global/bypass、client_routes 分组、动态评分、
 # 故障切换）。只支持 TCP CONNECT，UDP ASSOCIATE 会收到 reply 0x07。
 # 默认值：None（不启用）
-# 安全提示：**不支持入站认证**，端口可达即等于开放代理。务必用防火墙限制来源，
-# 不要直接对公网开放。
 # socks5_listen = "0.0.0.0:1080"
+
+# SOCKS5 入站认证（可选，RFC 1929 用户名/密码）
+# 两项都配才要求客户端认证，都不配则无认证。
+# 注意方向：这是"客户端连我们"的凭据；上面的 socks5_user / socks5_password
+# 是"我们连上游"的凭据，两者互不影响。
+# 安全提示：无限速、无防爆破。无论是否认证，都建议用防火墙限制来源。
+# socks5_in_user = "alice"
+# socks5_in_password = "secret"
 
 # 出站 socket 的 fwmark，用于策略路由
 # 默认值：2

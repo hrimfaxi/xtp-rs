@@ -157,9 +157,23 @@ pub struct Config {
     /// 完全相同的分流与上游选择逻辑（smart/global/bypass、客户端分组路由、
     /// 动态评分、故障切换）。不设置则不启用。
     ///
-    /// 注意：**不支持入站认证**，端口可达即等于开放代理，来源限制必须由防火墙承担。
+    /// 默认无认证；要限制谁能用，配 `socks5_in_user` + `socks5_in_password`。
+    /// 无论是否认证，来源限制都建议交给防火墙。
     /// 仅支持 TCP CONNECT，`UDP ASSOCIATE` 会收到 reply `0x07`。
     pub socks5_listen: Option<String>,
+
+    #[serde(default)]
+    /// SOCKS5 入站用户名。
+    ///
+    /// 与 `socks5_in_password` 同时配置时才要求客户端做用户名/密码认证（RFC 1929）。
+    ///
+    /// 注意方向：这是**客户端连我们**的凭据；`socks5_user` / `socks5_password`
+    /// 是**我们连上游**的凭据，两者互不影响。
+    pub socks5_in_user: Option<String>,
+
+    #[serde(default)]
+    /// SOCKS5 入站密码，需与 `socks5_in_user` 同时配置。
+    pub socks5_in_password: Option<String>,
 
     #[serde(default)]
     /// SOCKS5 用户名。
@@ -1169,6 +1183,22 @@ impl Config {
             }
         }
 
+        // 入站凭据必须成对；空值等于"看起来有认证、实际谁都能过"，比不配更危险。
+        match (&self.socks5_in_user, &self.socks5_in_password) {
+            (Some(u), Some(p)) => {
+                for (name, value) in [("socks5_in_user", u), ("socks5_in_password", p)] {
+                    if value.is_empty() || value.len() > 255 {
+                        bail!(
+                            "{name} must be 1..=255 bytes (RFC 1929), got {} bytes",
+                            value.len()
+                        );
+                    }
+                }
+            }
+            (None, None) => {}
+            _ => bail!("socks5_in_user and socks5_in_password must be set together"),
+        }
+
         Ok(())
     }
 
@@ -1281,6 +1311,8 @@ mod tests {
             listen: "[::]:10810".into(),
             udp: true,
             socks5_listen: None,
+            socks5_in_user: None,
+            socks5_in_password: None,
             socks5_user: None,
             socks5_password: None,
             fwmark: 2,
@@ -1635,6 +1667,52 @@ addr = "127.0.0.1:1080"
         };
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("socks5_listen"), "{err}");
+    }
+
+    #[test]
+    fn socks5_in_credentials_validation() {
+        let with = |user: Option<&str>, pass: Option<&str>| Config {
+            socks5_listen: Some("0.0.0.0:1080".into()),
+            socks5_in_user: user.map(str::to_string),
+            socks5_in_password: pass.map(str::to_string),
+            ..config_with_upstream()
+        };
+
+        // 合法：都不配（无认证），或成对且长度在 1..=255 字节
+        assert!(with(None, None).validate().is_ok());
+        assert!(with(Some("a"), Some("b")).validate().is_ok());
+        let max = "x".repeat(255);
+        assert!(with(Some(&max), Some(&max)).validate().is_ok());
+
+        // 只配一半：不能静默退化成无认证
+        for (u, p) in [(Some("a"), None), (None, Some("b"))] {
+            let err = with(u, p).validate().unwrap_err().to_string();
+            assert!(err.contains("must be set together"), "{err}");
+        }
+
+        // 空值：看起来有认证、实际谁都能过，比不配更危险
+        for (u, p) in [(Some(""), Some("b")), (Some("a"), Some(""))] {
+            let err = with(u, p).validate().unwrap_err().to_string();
+            assert!(err.contains("1..=255"), "{err}");
+        }
+
+        // 超长按字节而非字符计数（RFC 1929 的 ULEN/PLEN 是字节）
+        let too_long = "x".repeat(256);
+        let err = with(Some(&too_long), Some("b"))
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1..=255"), "{err}");
+
+        // 128 个汉字：字符数没超，字节数 384 超了，必须被拒
+        let cjk = "密".repeat(128);
+        assert_eq!(cjk.chars().count(), 128);
+        assert_eq!(cjk.len(), 384);
+        let err = with(Some("a"), Some(&cjk))
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1..=255"), "{err}");
     }
 
     #[test]

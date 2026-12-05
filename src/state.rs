@@ -764,6 +764,17 @@ impl AppState {
         }
     }
 
+    /// 入站 SOCKS5 认证凭据（客户端连我们）。
+    ///
+    /// 与 [`AppState::socks5_credentials`] 方向相反：那个是我们连上游用的。
+    /// 两者都给才启用，否则视为不认证。
+    pub fn socks5_in_credentials(&self) -> Option<(&str, &str)> {
+        match (&self.config.socks5_in_user, &self.config.socks5_in_password) {
+            (Some(u), Some(p)) => Some((u.as_str(), p.as_str())),
+            _ => None,
+        }
+    }
+
     /// 停止当前 generation 的 listener、UDP runtime 和辅助任务。
     ///
     /// reload 时不断已有 TCP 连接，只停 listener 和辅助 task。
@@ -1332,7 +1343,21 @@ impl AppState {
         )
         .with_context(|| format!("socks5 inbound bind {addr}"))?;
 
-        info!(addr = %listener.local_addr()?, "SOCKS5 inbound (no auth) listening");
+        let listen_addr = listener.local_addr()?;
+        // 两种状态都值得让人看见：无认证等于开放代理；有认证也挡不住旁路窥探，
+        // 因为 RFC 1929 的用户名/密码是明文传输的。
+        match self.socks5_in_credentials() {
+            Some(_) => warn!(
+                addr = %listen_addr,
+                "SOCKS5 inbound listening with RFC 1929 auth; credentials are sent in \
+                 clear text, use an encrypted tunnel on untrusted networks"
+            ),
+            None => warn!(
+                addr = %listen_addr,
+                "SOCKS5 inbound listening WITHOUT auth; anyone who can reach this port \
+                 can use the proxy, restrict sources with a firewall"
+            ),
+        }
 
         let state = Arc::clone(self);
         self.socks5_in_listeners.spawn(|cancel| async move {

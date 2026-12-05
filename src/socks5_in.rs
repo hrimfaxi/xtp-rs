@@ -1,4 +1,4 @@
-//! SOCKS5 服务端（入站）：无认证、仅 CONNECT。
+//! SOCKS5 服务端（入站）：可选 RFC 1929 用户名/密码认证、仅 CONNECT。
 //!
 //! 握手完成后不自己转发，而是把客户端声明的目标交给
 //! [`crate::tcp::connect_tcp_target`] + [`crate::tcp::relay_established`]，
@@ -84,7 +84,8 @@ pub async fn handle_socks5_in_connection(
     // 握手期由 connect_timeout_secs 兜底：这条监听没有并发上限，慢速客户端
     // 至少不能无限期占着任务。
     let handshake_timeout = Duration::from_secs(state.config.connect_timeout_secs);
-    let target = tokio::time::timeout(handshake_timeout, read_request(&mut client))
+    let creds = state.socks5_in_credentials();
+    let target = tokio::time::timeout(handshake_timeout, read_request(&mut client, creds))
         .await
         .map_err(|_| anyhow!("SOCKS5 inbound handshake timeout"))??;
 
@@ -158,8 +159,15 @@ pub async fn handle_socks5_in_connection(
     }
 }
 
-/// 读问候 + 请求，完成无认证协商。
-async fn read_request(stream: &mut TcpStream) -> Result<Socks5InTarget> {
+/// 问候 + 认证 + 请求。
+///
+/// `creds` 为 `None` 时只接受 no-auth，为 `Some` 时只接受 RFC 1929 用户名/密码。
+/// 两个方向都不接受"另一种方式"：配了凭据还允许 no-auth 等于没配；没配凭据却
+/// 接受 0x02 会让客户端误以为认证生效了。
+async fn read_request(
+    stream: &mut TcpStream,
+    creds: Option<(&str, &str)>,
+) -> Result<Socks5InTarget> {
     // --- 问候 ---
     let mut head = [0u8; 2];
     stream
@@ -179,21 +187,58 @@ async fn read_request(stream: &mut TcpStream) -> Result<Socks5InTarget> {
         .await
         .context("failed to read SOCKS5 auth methods")?;
 
-    // 入站不支持认证，只接受 no-auth。
-    if !methods.contains(&0x00) {
-        stream
-            .write_all(&[0x05, 0xFF])
-            .await
-            .context("failed to send SOCKS5 method rejection")?;
-        bail!(
-            "SOCKS5 client did not offer no-auth (methods: {:?})",
-            methods
-        );
-    }
+    let chosen = match creds {
+        Some(_) if methods.contains(&0x02) => 0x02,
+        None if methods.contains(&0x00) => 0x00,
+        _ => {
+            stream
+                .write_all(&[0x05, 0xFF])
+                .await
+                .context("failed to send SOCKS5 method rejection")?;
+            bail!("SOCKS5 client offered no acceptable auth method (methods: {methods:?})");
+        }
+    };
     stream
-        .write_all(&[0x05, 0x00])
+        .write_all(&[0x05, chosen])
         .await
         .context("failed to send SOCKS5 method selection")?;
+
+    // --- RFC 1929 用户名/密码子协商 ---
+    if let Some((user, pass)) = creds {
+        let mut head = [0u8; 2];
+        stream
+            .read_exact(&mut head)
+            .await
+            .context("failed to read SOCKS5 auth version")?;
+        if head[0] != 0x01 {
+            bail!("unsupported SOCKS5 auth version: {:#x}", head[0]);
+        }
+
+        let mut uname = vec![0u8; head[1] as usize];
+        stream
+            .read_exact(&mut uname)
+            .await
+            .context("failed to read SOCKS5 username")?;
+        let mut plen = [0u8; 1];
+        stream
+            .read_exact(&mut plen)
+            .await
+            .context("failed to read SOCKS5 password length")?;
+        let mut passwd = vec![0u8; plen[0] as usize];
+        stream
+            .read_exact(&mut passwd)
+            .await
+            .context("failed to read SOCKS5 password")?;
+
+        let ok = uname == user.as_bytes() && passwd == pass.as_bytes();
+        stream
+            .write_all(&[0x01, u8::from(!ok)])
+            .await
+            .context("failed to send SOCKS5 auth result")?;
+        if !ok {
+            bail!("SOCKS5 inbound authentication failed for user '{user}'");
+        }
+    }
 
     // --- 请求 ---
     let mut req = [0u8; 4];
@@ -426,10 +471,21 @@ mod tests {
         send: &[u8],
         expect_reply_len: usize,
     ) -> (Result<Socks5InTarget>, Vec<u8>) {
+        run_request_with_creds(send, expect_reply_len, None).await
+    }
+
+    async fn run_request_with_creds(
+        send: &[u8],
+        expect_reply_len: usize,
+        creds: Option<(&str, &str)>,
+    ) -> (Result<Socks5InTarget>, Vec<u8>) {
         let (mut server, mut client) = pair().await;
         client.write_all(send).await.unwrap();
 
-        let result = read_request(&mut server).await;
+        let result = read_request(&mut server, creds).await;
+        // 先关掉服务端：万一某条路径该回而没回，客户端会立刻读到 EOF，
+        // 而不是等满下面的超时。已写出的字节留在客户端接收缓冲里，不受影响。
+        drop(server);
 
         let mut out = vec![0u8; expect_reply_len];
         if expect_reply_len > 0 {
@@ -579,6 +635,61 @@ mod tests {
             Some(0x02)
         );
         assert!(format!("{e:#}").contains("localhost"), "{e:#}");
+    }
+
+    /// 构造"问候 + RFC 1929 认证 + CONNECT"的完整字节流。
+    fn auth_request(offer: &[u8], user: &str, pass: &str, host: &str, port: u16) -> Vec<u8> {
+        let mut v = vec![0x05, offer.len() as u8];
+        v.extend_from_slice(offer);
+        v.push(0x01); // auth version
+        v.push(user.len() as u8);
+        v.extend_from_slice(user.as_bytes());
+        v.push(pass.len() as u8);
+        v.extend_from_slice(pass.as_bytes());
+        v.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host.len() as u8]);
+        v.extend_from_slice(host.as_bytes());
+        v.extend_from_slice(&port.to_be_bytes());
+        v
+    }
+
+    #[tokio::test]
+    async fn credentials_accept_user_pass_and_parse_request() {
+        // 客户端同时提供 no-auth 与用户名/密码（我们的出站客户端就是这么发的），
+        // 配了凭据时必须选 0x02 而不是 0x00。
+        let req = auth_request(&[0x00, 0x02], "alice", "secret", "example.com", 443);
+        let (result, out) = run_request_with_creds(&req, 4, Some(("alice", "secret"))).await;
+        assert_eq!(out, [0x05, 0x02, 0x01, 0x00], "应选 0x02 且认证成功");
+        assert_eq!(
+            result.unwrap(),
+            Socks5InTarget::Domain {
+                host: "example.com".to_string(),
+                port: 443
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn credentials_reject_client_offering_only_no_auth() {
+        let (result, out) =
+            run_request_with_creds(&[0x05, 0x01, 0x00], 2, Some(("alice", "secret"))).await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(out, [0x05, 0xFF], "配了凭据不得接受 no-auth");
+    }
+
+    #[tokio::test]
+    async fn wrong_password_is_rejected() {
+        let req = auth_request(&[0x02], "alice", "wrong", "example.com", 443);
+        let (result, out) = run_request_with_creds(&req, 4, Some(("alice", "secret"))).await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(out, [0x05, 0x02, 0x01, 0x01], "STATUS 应为 0x01 失败");
+    }
+
+    #[tokio::test]
+    async fn no_credentials_rejects_client_offering_only_user_pass() {
+        // 没配凭据时不能接受 0x02：客户端会以为认证生效了。
+        let (result, out) = run_request(&[0x05, 0x01, 0x02], 2).await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(out, [0x05, 0xFF]);
     }
 
     #[test]

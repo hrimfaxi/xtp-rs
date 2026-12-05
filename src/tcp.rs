@@ -1133,11 +1133,39 @@ mod tests {
         listen_addr: SocketAddr,
         atyp_payload: &[u8],
     ) -> (TcpStream, [u8; 4]) {
+        socks5_client_connect_with_creds(listen_addr, atyp_payload, None).await
+    }
+
+    async fn socks5_client_connect_with_creds(
+        listen_addr: SocketAddr,
+        atyp_payload: &[u8],
+        creds: Option<(&str, &str)>,
+    ) -> (TcpStream, [u8; 4]) {
         let mut client = TcpStream::connect(listen_addr).await.unwrap();
-        client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
-        let mut sel = [0u8; 2];
-        client.read_exact(&mut sel).await.unwrap();
-        assert_eq!(sel, [0x05, 0x00], "服务端应选择 no-auth");
+        match creds {
+            None => {
+                client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+                let mut sel = [0u8; 2];
+                client.read_exact(&mut sel).await.unwrap();
+                assert_eq!(sel, [0x05, 0x00], "服务端应选择 no-auth");
+            }
+            Some((user, pass)) => {
+                // 同时提供 no-auth 与用户名/密码，验证服务端配了凭据时选 0x02
+                client.write_all(&[0x05, 0x02, 0x00, 0x02]).await.unwrap();
+                let mut sel = [0u8; 2];
+                client.read_exact(&mut sel).await.unwrap();
+                assert_eq!(sel, [0x05, 0x02], "服务端应选择用户名/密码");
+
+                let mut auth = vec![0x01, user.len() as u8];
+                auth.extend_from_slice(user.as_bytes());
+                auth.push(pass.len() as u8);
+                auth.extend_from_slice(pass.as_bytes());
+                client.write_all(&auth).await.unwrap();
+                let mut st = [0u8; 2];
+                client.read_exact(&mut st).await.unwrap();
+                assert_eq!(st, [0x01, 0x00], "认证应成功");
+            }
+        }
 
         client.write_all(atyp_payload).await.unwrap();
         let mut rep = [0u8; 4];
@@ -1204,6 +1232,53 @@ addr = "{upstream_addr}"
             recorded.lock().unwrap().as_deref(),
             Some("example.com:80"),
             "上游应收到客户端声明的域名"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn socks5_inbound_requires_configured_credentials() {
+        let (upstream_addr, recorded) = spawn_recording_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+socks5_in_user = "alice"
+socks5_in_password = "secret"
+force_socks5_domains = [".example.com"]
+
+[[upstream]]
+id = "u1"
+addr = "{upstream_addr}"
+"#
+        )));
+        let (listen_addr, cancel, handle) = spawn_socks5_inbound(Arc::clone(&state));
+
+        // 不带凭据的客户端必须被拒
+        let mut bare = TcpStream::connect(listen_addr).await.unwrap();
+        bare.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut sel = [0u8; 2];
+        bare.read_exact(&mut sel).await.unwrap();
+        assert_eq!(sel, [0x05, 0xFF], "未提供用户名/密码应被拒");
+
+        // 带正确凭据则正常转发
+        let mut req = vec![0x05, 0x01, 0x00, 0x03, 11];
+        req.extend_from_slice(b"example.com");
+        req.extend_from_slice(&80u16.to_be_bytes());
+
+        let (_client, rep) = tokio::time::timeout(
+            Duration::from_secs(5),
+            socks5_client_connect_with_creds(listen_addr, &req, Some(("alice", "secret"))),
+        )
+        .await
+        .expect("SOCKS5 入站握手超时");
+        assert_eq!(rep, [0x05, 0x00, 0x00, 0x01], "REP 应为成功");
+        assert_eq!(
+            recorded.lock().unwrap().as_deref(),
+            Some("example.com:80"),
+            "认证通过后应正常转发"
         );
 
         cancel.cancel();
