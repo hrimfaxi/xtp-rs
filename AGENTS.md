@@ -27,13 +27,14 @@ cargo test <test_name>
 | Feature | 作用 |
 |---------|------|
 | `geosite` | geosite.dat 域名路由（`geosite-rs` + `prost`） |
+| `http-in` | `socks5_listen` 的混合 HTTP 代理侧（CONNECT + 明文 `http://` 转发）；关掉后该端口只认 SOCKS5，非 `0x05` 首字节直接拒绝 |
 | `sniff-tls` | 从 TLS ClientHello 提取 SNI |
 | `sniff-http` | 从 HTTP 请求头提取 Host |
 | `sniff-quic` | 解析 QUIC Initial 包的 SNI（引入 `aes`、`hkdf`、`sha2`、`aes-gcm`） |
 | `sniff-tls-common` | TLS 公共代码，被 `sniff-quic` 和 `sniff-tls` 自动启用 |
 | `mimalloc` | 使用 mimalloc 分配器（低内存场景可选优化，默认使用系统 allocator） |
 
-默认启用全部 sniff + geosite + mimalloc。可禁用单个 sniff feature 以减小二进制体积。
+默认启用全部 sniff + geosite + http-in + mimalloc。可禁用单个 sniff feature 以减小二进制体积。
 
 ## 架构
 
@@ -47,6 +48,8 @@ cargo test <test_name>
 - `sniff/` — 协议嗅探器，统一 `Sniffer` trait。每个嗅探器通过 `#[cfg(feature = "...")]` 条件编译。
 - `upstream.rs` — 动态评分（`TCP_INFO` 吞吐量、QUIC 探针报告），加权随机选择。
 - `socks5.rs` — SOCKS5 客户端，支持认证。
+- `socks5_in.rs` — 入站代理服务端（`socks5_listen`）：SOCKS5 握手 + 首字节分派；`connect_inbound_target` 是两个前端共用的选路入口。
+- `http_in.rs` — 混合模式的 HTTP 侧（`http-in` feature）：CONNECT 隧道 + 明文 `http://` 转发，认证复用 `socks5_in_user/password` 走 Basic。
 - `socket_factory.rs` — Socket 创建，处理 `SO_MARK`、`IP_TRANSPARENT`、`SO_REUSEADDR/PORT`。
 
 ## 交叉编译

@@ -151,15 +151,31 @@ pub struct Config {
     pub udp: bool,
 
     #[serde(default)]
-    /// SOCKS5 入站监听地址（可选），例如 `"0.0.0.0:1080"`。
+    /// 入站代理监听地址（可选），例如 `"0.0.0.0:1080"`。
     ///
-    /// 设置后在该地址上开一个 SOCKS5 服务端口：客户端 CONNECT 的目标走与 tproxy
+    /// 设置后在该地址上开一个入站代理端口：客户端 CONNECT 的目标走与 tproxy
     /// 完全相同的分流与上游选择逻辑（smart/global/bypass、客户端分组路由、
     /// 动态评分、故障切换）。不设置则不启用。
     ///
-    /// 默认无认证；要限制谁能用，配 `socks5_in_user` + `socks5_in_password`。
+    /// 端口按首字节自动识别协议（mixed）：`0x05` 按 SOCKS5 处理，其余按 HTTP
+    /// 代理处理（`CONNECT` 隧道 + 明文 `http://` 绝对 URI 转发）。`https://`
+    /// 必须走 `CONNECT`。
+    ///
+    /// 明文转发只做 `GET` / `HEAD`：其他方法回 405，带 `Content-Length` 或
+    /// `Transfer-Encoding` 的请求回 400，一条连接只处理一条请求。HTTPS 下的任何
+    /// 方法都走 `CONNECT`，不受这些限制影响。
+    ///
+    /// 环回/未指定地址的目标一律拒绝（含 `::ffff:127.0.0.1`、带 zone id 的字面量）。
+    /// 但这条检查只覆盖**本机已知的 IP**：命中代理规则的域名会原样交给上游解析，
+    /// 上游把它解析成自己的环回地址时本机看不到、也拦不住 —— 需要隔离上游侧的
+    /// 环回服务，必须由上游自己限制最终拨号地址。
+    ///
+    /// 默认无认证；要限制谁能用，配 `socks5_in_user` + `socks5_in_password`
+    /// （SOCKS5 走 RFC 1929，HTTP 走 `Proxy-Authorization: Basic`）。
     /// 无论是否认证，来源限制都建议交给防火墙。
-    /// 仅支持 TCP CONNECT，`UDP ASSOCIATE` 会收到 reply `0x07`。
+    ///
+    /// SOCKS5 侧仅支持 TCP CONNECT，`UDP ASSOCIATE` 会收到 reply `0x07`。
+    /// 编译时关掉 `http-in` feature 则该端口只认 SOCKS5。
     pub socks5_listen: Option<String>,
 
     #[serde(default)]
@@ -1197,6 +1213,23 @@ impl Config {
             }
             (None, None) => {}
             _ => bail!("socks5_in_user and socks5_in_password must be set together"),
+        }
+
+        // RFC 7617 规定 Basic 凭据的第一个冒号是分隔符，用户名不能含冒号。带冒号的
+        // 用户名在 SOCKS5 侧（RFC 1929 有长度前缀）仍然有效，但 HTTP 侧永远认证不
+        // 成功 —— 这种「同一对凭据两种协议行为不同」必须让人看见。不打印用户名。
+        //
+        // 只在启用 http-in 的构建里提示：纯 SOCKS5 构建根本没有 HTTP 认证这回事。
+        #[cfg(feature = "http-in")]
+        if self
+            .socks5_in_user
+            .as_deref()
+            .is_some_and(|user| user.contains(':'))
+        {
+            warn!(
+                "socks5_in_user contains ':'; HTTP Basic auth splits on the first colon, so \
+                 HTTP clients can never authenticate with this username (SOCKS5 is unaffected)"
+            );
         }
 
         Ok(())

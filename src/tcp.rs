@@ -1056,6 +1056,107 @@ mod tests {
         (addr, hits)
     }
 
+    /// 握手成功后就彻底静默、也不关连接的假上游：模拟忽略 `Connection: close`
+    /// 的源站，用来验证明文转发的空闲回收。
+    #[cfg(feature = "http-in")]
+    async fn serve_silent_fake_socks5(mut sock: TcpStream) -> std::io::Result<()> {
+        let mut head = [0u8; 2];
+        sock.read_exact(&mut head).await?;
+        let mut methods = vec![0u8; head[1] as usize];
+        sock.read_exact(&mut methods).await?;
+        sock.write_all(&[0x05, 0x00]).await?;
+
+        let mut req = [0u8; 4];
+        sock.read_exact(&mut req).await?;
+        let skip = match req[3] {
+            0x01 => 6,
+            0x04 => 18,
+            0x03 => {
+                let mut len = [0u8; 1];
+                sock.read_exact(&mut len).await?;
+                len[0] as usize + 2
+            }
+            _ => return Ok(()),
+        };
+        let mut dst = vec![0u8; skip];
+        sock.read_exact(&mut dst).await?;
+        sock.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await?;
+
+        // 不读、不写、不关：把 socket 挂在这里。
+        std::future::pending::<()>().await;
+        Ok(())
+    }
+
+    /// 假 SOCKS5 上游：握手成功后把 `len` 字节写完就关连接，用于验证响应回传的完整性。
+    #[cfg(feature = "http-in")]
+    async fn serve_blob_fake_socks5(mut sock: TcpStream, len: usize) -> std::io::Result<()> {
+        let mut head = [0u8; 2];
+        sock.read_exact(&mut head).await?;
+        let mut methods = vec![0u8; head[1] as usize];
+        sock.read_exact(&mut methods).await?;
+        sock.write_all(&[0x05, 0x00]).await?;
+
+        let mut req = [0u8; 4];
+        sock.read_exact(&mut req).await?;
+        let skip = match req[3] {
+            0x01 => 6,
+            0x04 => 18,
+            0x03 => {
+                let mut len = [0u8; 1];
+                sock.read_exact(&mut len).await?;
+                len[0] as usize + 2
+            }
+            _ => return Ok(()),
+        };
+        let mut dst = vec![0u8; skip];
+        sock.read_exact(&mut dst).await?;
+        sock.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await?;
+
+        // 每个字节编码自己的位置：截断、改写和「同长度但错位」都能被抓到。
+        let blob: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        sock.write_all(&blob).await?;
+        // 先关写方向再把读方向读干净：直接 drop 一个还有未读数据的 socket 会发
+        // RST，把还躺在内核缓冲里的响应数据一起丢掉，测试就会误判成代理截断。
+        sock.shutdown().await?;
+        let mut drain = [0u8; 1024];
+        while let Ok(n) = sock.read(&mut drain).await {
+            if n == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "http-in")]
+    async fn spawn_blob_fake_socks5(len: usize) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = serve_blob_fake_socks5(sock, len).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[cfg(feature = "http-in")]
+    async fn spawn_silent_fake_socks5() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = serve_silent_fake_socks5(sock).await;
+                });
+            }
+        });
+        addr
+    }
+
     async fn serve_fake_socks5(sock: &mut TcpStream) -> std::io::Result<()> {
         serve_fake_socks5_recording(sock, None).await
     }
@@ -1495,6 +1596,447 @@ addr = "{upstream_addr}"
             *recorded.lock().unwrap(),
             None,
             "force_direct_ips 命中时必须直连，不得改走上游"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    /// 以 HTTP 代理客户端身份连入 `listen_addr`，发出 `request` 并读回状态行。
+    ///
+    /// 只读状态行：CONNECT 成功时状态行后面只有空行，错误时还有响应头 —— 交给
+    /// 各用例自己决定读多少。
+    #[cfg(feature = "http-in")]
+    async fn http_client_request(listen_addr: SocketAddr, request: &[u8]) -> (TcpStream, String) {
+        let mut client = TcpStream::connect(listen_addr).await.unwrap();
+        client.write_all(request).await.unwrap();
+        let mut status = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            client.read_exact(&mut byte).await.unwrap();
+            status.push(byte[0]);
+            if status.ends_with(b"\r\n") {
+                break;
+            }
+        }
+        (client, String::from_utf8(status).unwrap())
+    }
+
+    #[tokio::test]
+    async fn socks5_inbound_serves_both_protocols_on_one_port() {
+        // 同一个端口必须同时说两种协议：0x05 走 SOCKS5，方法名开头走 HTTP。
+        // 这条用例在两种构建下都跑：启用 http-in 时 HTTP 必须成功，关闭时 HTTP
+        // 必须被拒、而 SOCKS5 仍然可用 —— 这正是「给已有 socks5_listen 加 mixed」
+        // 对运维承诺的东西。
+        let (upstream_addr, recorded) = spawn_recording_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+force_socks5_domains = [".example.com"]
+
+[[upstream]]
+id = "u1"
+addr = "{upstream_addr}"
+"#
+        )));
+        let (listen_addr, cancel, handle) = spawn_socks5_inbound(Arc::clone(&state));
+
+        #[cfg(feature = "http-in")]
+        {
+            let (mut client, status) = tokio::time::timeout(
+                Duration::from_secs(5),
+                http_client_request(
+                    listen_addr,
+                    b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+                ),
+            )
+            .await
+            .expect("HTTP CONNECT 握手超时");
+            assert_eq!(status, "HTTP/1.1 200 Connection Established\r\n");
+            let mut tail = [0u8; 2];
+            client.read_exact(&mut tail).await.unwrap();
+            assert_eq!(&tail, b"\r\n", "200 之后应紧跟一个空行");
+
+            client.write_all(b"ping").await.unwrap();
+            let mut echo = [0u8; 4];
+            client.read_exact(&mut echo).await.unwrap();
+            assert_eq!(&echo, b"ping", "隧道载荷应经假 SOCKS5 上游回显");
+            assert_eq!(
+                recorded.lock().unwrap().as_deref(),
+                Some("example.com:443"),
+                "上游应收到 CONNECT 声明的域名"
+            );
+        }
+        // 关掉 http-in 时，同一个请求必须被拒（不回 200），也不能拨号。
+        #[cfg(not(feature = "http-in"))]
+        {
+            let mut client = TcpStream::connect(listen_addr).await.unwrap();
+            client
+                .write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = [0u8; 16];
+            let res = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+                .await
+                .expect("关闭 http-in 时 HTTP 请求应被立即拒绝");
+            assert!(
+                matches!(res, Ok(0) | Err(_)),
+                "关闭 http-in 时不得回任何 HTTP 响应：{res:?}"
+            );
+            assert_eq!(*recorded.lock().unwrap(), None, "HTTP 请求不该拨号");
+        }
+
+        // 同一个监听器上再走一次 SOCKS5 CONNECT：mixed 的承诺是两种协议共存，
+        // 只测 HTTP 等于没测「已有的 SOCKS5 客户端仍然可用」。
+        let mut req = vec![0x05, 0x01, 0x00, 0x03, 11];
+        req.extend_from_slice(b"example.com");
+        req.extend_from_slice(&80u16.to_be_bytes());
+        let (mut socks, rep) = tokio::time::timeout(
+            Duration::from_secs(5),
+            socks5_client_connect(listen_addr, &req),
+        )
+        .await
+        .expect("SOCKS5 握手超时");
+        assert_eq!(rep, [0x05, 0x00, 0x00, 0x01], "同一端口应同时接受 SOCKS5");
+        let mut bnd = [0u8; 6];
+        socks.read_exact(&mut bnd).await.unwrap();
+        socks.write_all(b"ping").await.unwrap();
+        let mut echo = [0u8; 4];
+        socks.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping", "SOCKS5 载荷应经假上游回显");
+        assert_eq!(
+            recorded.lock().unwrap().as_deref(),
+            Some("example.com:80"),
+            "SOCKS5 CONNECT 的目标也应到达上游"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[cfg(feature = "http-in")]
+    #[tokio::test]
+    async fn socks5_inbound_http_requires_credentials() {
+        // 同一端口不能一边要密码一边放行：SOCKS5 侧配了凭据，HTTP 侧也必须要求。
+        let (upstream_addr, recorded) = spawn_recording_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+socks5_in_user = "alice"
+socks5_in_password = "secret"
+force_socks5_domains = [".example.com"]
+
+[[upstream]]
+id = "u1"
+addr = "{upstream_addr}"
+"#
+        )));
+        let (listen_addr, cancel, handle) = spawn_socks5_inbound(Arc::clone(&state));
+
+        let (_bare, status) = tokio::time::timeout(
+            Duration::from_secs(5),
+            http_client_request(listen_addr, b"CONNECT example.com:443 HTTP/1.1\r\n\r\n"),
+        )
+        .await
+        .expect("HTTP 认证超时");
+        assert_eq!(status, "HTTP/1.1 407 Proxy Authentication Required\r\n");
+        assert_eq!(*recorded.lock().unwrap(), None, "未认证不得建连");
+
+        let (_client, status) = tokio::time::timeout(
+            Duration::from_secs(5),
+            http_client_request(
+                listen_addr,
+                concat!(
+                    "CONNECT example.com:443 HTTP/1.1\r\n",
+                    "Proxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n",
+                    "\r\n"
+                )
+                .as_bytes(),
+            ),
+        )
+        .await
+        .expect("HTTP 认证超时");
+        assert_eq!(status, "HTTP/1.1 200 Connection Established\r\n");
+        assert_eq!(
+            recorded.lock().unwrap().as_deref(),
+            Some("example.com:443"),
+            "认证通过后应正常转发"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[cfg(feature = "http-in")]
+    #[tokio::test]
+    async fn socks5_inbound_http_forward_rewrites_request() {
+        // 明文 HTTP 没有隧道：重写后的请求头直接送给上游，客户端不应收到任何回复
+        // （假上游把收到的字节回显，正好用来检查重写结果）。
+        let (upstream_addr, recorded) = spawn_recording_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+force_socks5_domains = [".example.com"]
+
+[[upstream]]
+id = "u1"
+addr = "{upstream_addr}"
+"#
+        )));
+        let (listen_addr, cancel, handle) = spawn_socks5_inbound(Arc::clone(&state));
+
+        let mut client = TcpStream::connect(listen_addr).await.unwrap();
+        client
+            .write_all(
+                b"GET http://example.com/x HTTP/1.1\r\n\
+                  Host: example.com\r\n\
+                  Proxy-Connection: keep-alive\r\n\
+                  \r\n",
+            )
+            .await
+            .unwrap();
+
+        let expect = b"GET /x HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
+        let mut echoed = vec![0u8; expect.len()];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut echoed))
+            .await
+            .expect("HTTP 转发超时")
+            .expect("上游回显不足");
+        assert_eq!(
+            echoed, expect,
+            "转发请求应改写成 origin-form、重写 Host 并加 Connection: close"
+        );
+        assert_eq!(
+            recorded.lock().unwrap().as_deref(),
+            Some("example.com:80"),
+            "上游应收到绝对 URI 里的主机"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[cfg(feature = "http-in")]
+    #[tokio::test]
+    async fn socks5_inbound_http_forward_ignores_second_request() {
+        // 明文转发是单向的：客户端把这条代理连接当 keep-alive 复用、在响应之后再发
+        // 一条请求（带着代理凭据和别的站点 Cookie）时，那些字节绝不能到达第一个目标。
+        // 假上游会把收到的字节回显，所以「读不到字节」就等于「没被转发」。
+        let (upstream_addr, recorded) = spawn_recording_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+force_socks5_domains = [".example.com"]
+
+[[upstream]]
+id = "u1"
+addr = "{upstream_addr}"
+"#
+        )));
+        let (listen_addr, cancel, handle) = spawn_socks5_inbound(Arc::clone(&state));
+
+        let mut client = TcpStream::connect(listen_addr).await.unwrap();
+        client
+            .write_all(b"GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+
+        let expect = b"GET /x HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
+        let mut echoed = vec![0u8; expect.len()];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut echoed))
+            .await
+            .expect("首条请求回显超时")
+            .expect("上游回显不足");
+        assert_eq!(echoed, expect);
+
+        client
+            .write_all(
+                b"GET http://b.example.com/2 HTTP/1.1\r\n\
+                  Proxy-Authorization: Basic c2VjcmV0\r\n\
+                  \r\n",
+            )
+            .await
+            .unwrap();
+        // 第二条请求既不转发，也不让客户端傻等源站超时：代理立刻断开这条连接。
+        let mut buf = [0u8; 64];
+        let closed = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("第二条请求之后连接没有立刻断开");
+        assert!(
+            matches!(closed, Ok(0) | Err(_)),
+            "应立刻断开而不是转发或挂住：{closed:?}"
+        );
+        assert_eq!(
+            recorded.lock().unwrap().as_deref(),
+            Some("example.com:80"),
+            "只应拨号第一个目标"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[cfg(feature = "http-in")]
+    #[tokio::test]
+    async fn socks5_inbound_http_forward_keeps_response_after_client_half_close() {
+        // 客户端发完请求就半关闭写方向、并且延迟读：代理写客户端会卡住，此时探测到
+        // 半关闭不能把正在写的那一块丢掉，否则响应会出现空洞或截断。
+        const BLOB_LEN: usize = 8 * 1024 * 1024;
+        let upstream_addr = spawn_blob_fake_socks5(BLOB_LEN).await;
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+force_socks5_domains = [".example.com"]
+
+[[upstream]]
+id = "u1"
+addr = "{upstream_addr}"
+"#
+        )));
+        let (listen_addr, cancel, handle) = spawn_socks5_inbound(Arc::clone(&state));
+
+        // 小接收缓冲：让代理写客户端时确实会卡住，而不是全部塞进内核缓冲。
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.set_recv_buffer_size(2048).unwrap();
+        let mut client = sock.connect(listen_addr).await.unwrap();
+
+        client
+            .write_all(b"GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+        // 先让代理把内核发送缓冲写满、卡在「写客户端」上；再半关闭写方向。
+        // 顺序很重要：FIN 必须在写卡住之后才到，探测分支才会在「一块响应写到一半」
+        // 的时候命中。
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        client.shutdown().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // 用 read_to_end + 总超时：既要读到正常 EOF（RST 会返回 Err，不能当通过），
+        // 也要在卡住时立刻失败而不是挂到测试超时。
+        let mut received = Vec::with_capacity(BLOB_LEN);
+        tokio::time::timeout(Duration::from_secs(30), client.read_to_end(&mut received))
+            .await
+            .expect("读完响应超时：代理卡住了")
+            .expect("读响应失败（连接被 RST 而不是正常 FIN 结束）");
+        assert_eq!(received.len(), BLOB_LEN, "半关闭后响应被截断或出现空洞");
+        assert!(
+            received
+                .iter()
+                .enumerate()
+                .all(|(i, b)| *b == (i % 251) as u8),
+            "响应内容被改写或错位"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[cfg(feature = "http-in")]
+    #[tokio::test]
+    async fn socks5_inbound_http_forward_reclaims_silent_upstream() {
+        // 源站握手成功后既不回响应也不关连接：明文转发必须按空闲超时回收，否则每条
+        // 这样的连接都永久占着协程、两个 fd 和上游活跃连接计数。
+        let upstream_addr = spawn_silent_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+half_close_timeout = 1
+force_socks5_domains = [".example.com"]
+
+[[upstream]]
+id = "u1"
+addr = "{upstream_addr}"
+"#
+        )));
+        let (listen_addr, cancel, handle) = spawn_socks5_inbound(Arc::clone(&state));
+
+        let mut client = TcpStream::connect(listen_addr).await.unwrap();
+        client
+            .write_all(b"GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 16];
+        let reclaimed = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .expect("空闲超时没有回收这条转发连接");
+        assert!(
+            matches!(reclaimed, Ok(0) | Err(_)),
+            "源站静默时这条连接应被回收：{reclaimed:?}"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[cfg(feature = "http-in")]
+    #[tokio::test]
+    async fn socks5_inbound_http_rejects_loopback_connect() {
+        // 环回/未指定地址必须 403：HTTP 侧与 SOCKS5 侧共用同一层拦截，
+        // 不拦就等于把只监听环回的管理接口开放给 LAN。
+        let (upstream_addr, recorded) = spawn_recording_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+
+[[upstream]]
+id = "u1"
+addr = "{upstream_addr}"
+"#
+        )));
+        let (listen_addr, cancel, handle) = spawn_socks5_inbound(Arc::clone(&state));
+
+        for target in ["127.0.0.1:80", "[::1]:80", "[::ffff:127.0.0.1]:80"] {
+            let req = format!("CONNECT {target} HTTP/1.1\r\n\r\n");
+            let (_client, status) = tokio::time::timeout(
+                Duration::from_secs(5),
+                http_client_request(listen_addr, req.as_bytes()),
+            )
+            .await
+            .expect("HTTP CONNECT 超时");
+            assert_eq!(status, "HTTP/1.1 403 Forbidden\r\n", "{target} 应 403");
+        }
+        assert_eq!(*recorded.lock().unwrap(), None, "环回目标不得建连");
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[cfg(feature = "http-in")]
+    #[tokio::test]
+    async fn socks5_inbound_http_reports_connect_failure_without_200() {
+        // 建连失败必须在 200 之前暴露：客户端拿 200 当隧道可用的信号，
+        // 提前回等于把失败伪装成成功。上游拒绝 → 502。
+        let (upstream_addr, _hits) = spawn_refusing_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+force_socks5_ips = ["1.2.3.4"]
+
+[[upstream]]
+id = "u1"
+addr = "{upstream_addr}"
+"#
+        )));
+        let (listen_addr, cancel, handle) = spawn_socks5_inbound(Arc::clone(&state));
+
+        let (_client, status) = tokio::time::timeout(
+            Duration::from_secs(5),
+            http_client_request(listen_addr, b"CONNECT 1.2.3.4:80 HTTP/1.1\r\n\r\n"),
+        )
+        .await
+        .expect("HTTP CONNECT 超时");
+        assert_eq!(
+            status, "HTTP/1.1 502 Bad Gateway\r\n",
+            "上游拒绝连接时不得回 200"
         );
 
         cancel.cancel();

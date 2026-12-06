@@ -1,8 +1,16 @@
-//! SOCKS5 服务端（入站）：可选 RFC 1929 用户名/密码认证、仅 CONNECT。
+//! 入站代理服务端（`socks5_listen`）：SOCKS5，外加可选的混合 HTTP 代理。
+//!
+//! SOCKS5 侧可选 RFC 1929 用户名/密码认证，只支持 CONNECT。
+//!
+//! 混合（mixed）侧靠首字节区分协议：`0x05` 是 SOCKS5，其余按 HTTP 代理处理
+//! （`CONNECT` 隧道 + 明文 `http://` 绝对 URI 转发），实现见 `crate::http_in`
+//! （`http-in` feature）。两种协议共用同一个端口与同一套认证凭据，HTTP 侧用
+//! `Proxy-Authorization`。
 //!
 //! 握手完成后不自己转发，而是把客户端声明的目标交给
-//! [`crate::tcp::connect_tcp_target`] + [`crate::tcp::relay_established`]，
-//! 从而与 tproxy 路径共用同一套分流、分组路由、动态评分与故障切换。
+//! [`connect_inbound_target`] → [`crate::tcp::connect_tcp_target`] +
+//! [`crate::tcp::relay_established`]，从而与 tproxy 路径共用同一套分流、分组路由、
+//! 动态评分与故障切换。
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -14,7 +22,22 @@ use tracing::{debug, trace};
 
 use crate::socks5::Socks5ReplyError;
 use crate::state::AppState;
-use crate::tcp::{connect_tcp_target, relay_established};
+use crate::tcp::{TcpConnection, connect_tcp_target, relay_established};
+
+/// 域名本地解析超时的标记。
+///
+/// 只用字符串的话，HTTP 侧无法把「解析超时」和「解析失败」分开，会把 504 退化成
+/// 502。SOCKS5 侧仍然按 `Socks5ReplyError(0x04)` 回，行为不变。
+#[derive(Debug)]
+pub(crate) struct ResolveTimeout;
+
+impl std::fmt::Display for ResolveTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("local domain resolve timeout")
+    }
+}
+
+impl std::error::Error for ResolveTimeout {}
 
 /// 域名目标需要本地解析时的超时。
 ///
@@ -37,6 +60,26 @@ const UNSPEC_ADDR: SocketAddr = SocketAddr::new(UNRESOLVED_IP, 0);
 pub enum Socks5InTarget {
     Ip(SocketAddr),
     Domain { host: String, port: u16 },
+}
+
+/// 把「host + port」规整成入站目标：IP 字面量转成 IP 目标，其余保持域名。
+///
+/// SOCKS5 的 ATYP=0x03 与 HTTP 的 authority 都可能把 IP 写成字符串
+/// （`"127.0.0.1"`、`"[::1]"`）。不转成 IP 目标的话，Global 模式会跳过本地解析、
+/// 把这个串原样甩给上游，而上游多半就在本机，它按 IP 解读后连到路由器自己的
+/// 环回 —— 环回拦截形同虚设。
+pub(crate) fn target_from_host_port(host: &str, port: u16) -> Socks5InTarget {
+    match host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+    {
+        Ok(ip) => Socks5InTarget::Ip(SocketAddr::new(ip, port)),
+        Err(_) => Socks5InTarget::Domain {
+            host: host.to_string(),
+            port,
+        },
+    }
 }
 
 /// 只在本机可达的地址：环回与未指定。
@@ -83,17 +126,126 @@ pub async fn handle_socks5_in_connection(
 ) -> Result<()> {
     // 握手期由 connect_timeout_secs 兜底：这条监听没有并发上限，慢速客户端
     // 至少不能无限期占着任务。
-    let handshake_timeout = Duration::from_secs(state.config.connect_timeout_secs);
+    //
+    // 首字节与后续握手共用同一个 deadline：分两段各套一次超时，慢速客户端
+    // （先发 1 字节再卡住）就能占住两倍时长。
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(state.config.connect_timeout_secs);
+    let first = peek_first_byte(&client, deadline).await?;
+
+    if first == 0x05 {
+        handle_socks5(&mut client, peer_addr, &state, deadline).await
+    } else {
+        handle_other_protocol(&mut client, peer_addr, &state, deadline, first).await
+    }
+}
+
+/// 窥探首字节判断协议，不消费任何数据。
+///
+/// SOCKS5 的问候固定以 `0x05` 开头，HTTP 请求以方法名（可打印 ASCII）开头，
+/// 两者不重叠，所以同端口靠这一个字节分流（sing-box / mihomo 的 mixed 同思路）。
+/// 用 peek 而不是先读再回放：SOCKS5 与 HTTP 两个解析器都能直接从流上继续读，
+/// 省掉一层 replay 包装，也让 SOCKS5 路径的行为与纯 SOCKS5 监听完全一致。
+async fn peek_first_byte(client: &TcpStream, deadline: tokio::time::Instant) -> Result<u8> {
+    let mut buf = [0u8; 1];
+    let n = tokio::time::timeout_at(deadline, client.peek(&mut buf))
+        .await
+        .map_err(|_| anyhow!("inbound handshake timeout while waiting for the first byte"))?
+        .context("failed to peek the first inbound byte")?;
+    if n == 0 {
+        bail!("client closed the connection before sending anything");
+    }
+    Ok(buf[0])
+}
+
+/// 非 SOCKS5 首字节：混合模式下按 HTTP 代理处理。
+#[cfg(feature = "http-in")]
+async fn handle_other_protocol(
+    client: &mut TcpStream,
+    peer_addr: SocketAddr,
+    state: &Arc<AppState>,
+    deadline: tokio::time::Instant,
+    first: u8,
+) -> Result<()> {
+    // HTTP 方法名一定以大写字母开头。SOCKS4（0x04）、TLS（0x16）、QUIC 之类的
+    // 误连探针在这里立刻拒掉，不用进 HTTP 解析器干等满超时。
+    if !first.is_ascii_uppercase() {
+        bail!(
+            "unsupported inbound first byte {first:#x} on socks5_listen: not SOCKS5 (0x05) and \
+             not an HTTP method"
+        );
+    }
+    crate::http_in::handle_http_in_connection(client, peer_addr, state, deadline).await
+}
+
+/// 未启用 `http-in` feature：非 SOCKS5 首字节一律拒绝，不做任何猜测。
+#[cfg(not(feature = "http-in"))]
+async fn handle_other_protocol(
+    _client: &mut TcpStream,
+    _peer_addr: SocketAddr,
+    _state: &Arc<AppState>,
+    _deadline: tokio::time::Instant,
+    first: u8,
+) -> Result<()> {
+    bail!(
+        "unsupported inbound first byte {first:#x} on socks5_listen: not SOCKS5 (0x05), and this \
+         build was compiled without the `http-in` feature"
+    )
+}
+
+/// SOCKS5 前端：问候 + 认证 + CONNECT 请求。
+async fn handle_socks5(
+    client: &mut TcpStream,
+    peer_addr: SocketAddr,
+    state: &Arc<AppState>,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
     let creds = state.socks5_in_credentials();
-    let target = tokio::time::timeout(handshake_timeout, read_request(&mut client, creds))
+    let target = tokio::time::timeout_at(deadline, read_request(client, creds))
         .await
         .map_err(|_| anyhow!("SOCKS5 inbound handshake timeout"))??;
 
-    let (orig_dst, domain_hint, direct_override) = match &target {
+    let connected = connect_inbound_target(client, peer_addr, &target, state).await;
+    match connected {
+        Ok((orig_dst, mut conn)) => {
+            // 建连成功后才回 REP=0x00：SOCKS5 要求回复反映建连结果。
+            let bnd = conn.upstream.local_addr().unwrap_or(UNSPEC_ADDR);
+            write_reply(client, 0x00, bnd).await?;
+            relay_established(
+                client,
+                &mut conn.upstream,
+                conn.up.as_ref(),
+                orig_dst,
+                state,
+            )
+            .await
+        }
+        Err(e) => {
+            let rep = rep_code_for(&e);
+            // 尽力回错误码；客户端可能已经走了，失败不影响这里的返回值。
+            let _ = write_reply(client, rep, UNSPEC_ADDR).await;
+            Err(e)
+        }
+    }
+}
+
+/// 把客户端声明的目标接到分流 / 上游选择 / 故障切换的公共路径上。
+///
+/// SOCKS5 与 HTTP 两个前端共用：协议差异只在握手与回复格式，选路必须完全一致，
+/// 否则同一个端口上两种协议会跑出两套分流结论。
+///
+/// 失败时错误本身携带语义（`Socks5ReplyError` / `io::Error`），由各前端翻译成
+/// 自己的回复码。
+pub(crate) async fn connect_inbound_target(
+    client: &TcpStream,
+    peer_addr: SocketAddr,
+    target: &Socks5InTarget,
+    state: &Arc<AppState>,
+) -> Result<(SocketAddr, TcpConnection)> {
+    let (orig_dst, domain_hint, direct_override) = match target {
         Socks5InTarget::Ip(addr) => {
             if is_local_only_addr(addr.ip()) {
-                let _ = write_reply(&mut client, 0x02, UNSPEC_ADDR).await;
-                bail!("refusing to connect to local-only address {addr}");
+                return Err(reject_local_only(&addr.to_string()));
             }
             // SOCKS5 客户端在拿到 REP 之前不会发任何数据，嗅探必然白等满超时，
             // 所以这里把 IP 判定结果直接钉死、跳过整段嗅探。tproxy 路径能嗅到
@@ -102,19 +254,7 @@ pub async fn handle_socks5_in_connection(
             (*addr, None, Some(direct))
         }
         Socks5InTarget::Domain { host, port } => {
-            let (ip, forced) = match resolve_for_routing(host, *port, &state).await {
-                Ok(v) => v,
-                Err(e) => {
-                    // 本地判定目标不可达时携带要回的 REP（如环回 → 0x02），
-                    // 其余（解析失败）按 host unreachable 处理。
-                    let rep = e
-                        .downcast_ref::<Socks5ReplyError>()
-                        .map_or(0x04, |reply| reply.0);
-                    // 客户端可能已经走了，回写失败不该盖掉真正的错误。
-                    let _ = write_reply(&mut client, rep, UNSPEC_ADDR).await;
-                    return Err(e);
-                }
-            };
+            let (ip, forced) = resolve_for_routing(host, *port, state).await?;
             (SocketAddr::new(ip, *port), Some(host.clone()), forced)
         }
     };
@@ -124,39 +264,20 @@ pub async fn handle_socks5_in_connection(
         target = ?target,
         orig_dst = %orig_dst,
         direct_override = ?direct_override,
-        "SOCKS5 inbound request"
+        "inbound proxy request"
     );
 
-    match connect_tcp_target(
-        &client,
+    let conn = connect_tcp_target(
+        client,
         peer_addr,
         orig_dst,
         domain_hint.as_deref(),
         direct_override,
-        &state,
+        state,
     )
-    .await
-    {
-        Ok(mut conn) => {
-            // 建连成功后才回 REP=0x00：SOCKS5 要求回复反映建连结果。
-            let bnd = conn.upstream.local_addr().unwrap_or(UNSPEC_ADDR);
-            write_reply(&mut client, 0x00, bnd).await?;
-            relay_established(
-                &mut client,
-                &mut conn.upstream,
-                conn.up.as_ref(),
-                orig_dst,
-                &state,
-            )
-            .await
-        }
-        Err(e) => {
-            let rep = rep_code_for(&e);
-            // 尽力回错误码；客户端可能已经走了，失败不影响这里的返回值。
-            let _ = write_reply(&mut client, rep, UNSPEC_ADDR).await;
-            Err(e)
-        }
-    }
+    .await?;
+
+    Ok((orig_dst, conn))
 }
 
 /// 问候 + 认证 + 请求。
@@ -305,18 +426,7 @@ async fn read_request(
                 .context("failed to read SOCKS5 domain port")?;
             let host = String::from_utf8(host).context("SOCKS5 domain is not valid UTF-8")?;
             let port = u16::from_be_bytes(port);
-
-            // 客户端可能把 IP 直接写成域名串（"127.0.0.1"、"[::1]"）。不转成 IP
-            // 目标的话，Global 模式会跳过本地解析、把这个串原样甩给上游，而上游
-            // 多半就在本机，它按 IP 解读后连到路由器自己的环回 —— 环回拦截形同虚设。
-            match host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<IpAddr>()
-            {
-                Ok(ip) => Socks5InTarget::Ip(SocketAddr::new(ip, port)),
-                Err(_) => Socks5InTarget::Domain { host, port },
-            }
+            target_from_host_port(&host, port)
         }
         other => {
             stream
@@ -400,8 +510,16 @@ async fn resolve_for_routing(
     match state.domain_direct_verdict(host) {
         Some(false) => Ok((UNRESOLVED_IP, Some(false))),
         Some(true) => {
-            let ip = resolve_host(host, port).await.with_context(|| {
-                format!("domain '{host}' is force-direct but cannot be resolved locally")
+            // 解析不出来时携带 REP 0x04（host unreachable）：域名规则已经判为直连，
+            // 没有 IP 就没法直连，退回代理会绕过用户显式配置的直连意图。
+            //
+            // 用 `context` 而不是把原始错误格式化进消息：错误链要留着原始类型
+            // （`ResolveTimeout` / `io::Error`），HTTP 侧才能把超时回成 504 而不是 502。
+            let ip = resolve_host(host, port).await.map_err(|e| {
+                e.context(format!(
+                    "domain '{host}' is force-direct but cannot be resolved locally"
+                ))
+                .context(Socks5ReplyError(0x04))
             })?;
             if is_local_only_addr(ip) {
                 return Err(reject_local_only(host));
@@ -433,7 +551,7 @@ async fn resolve_host(host: &str, port: u16) -> Result<IpAddr> {
         tokio::net::lookup_host((host, port)),
     )
     .await
-    .map_err(|_| anyhow!("resolve '{host}' timeout"))?
+    .map_err(|_| anyhow::Error::from(ResolveTimeout).context(format!("resolve '{host}' timeout")))?
     .with_context(|| format!("resolve '{host}' failed"))?;
 
     let mut first_v6 = None;
@@ -690,6 +808,18 @@ mod tests {
         let (result, out) = run_request(&[0x05, 0x01, 0x02], 2).await;
         assert!(result.is_err(), "{result:?}");
         assert_eq!(out, [0x05, 0xFF]);
+    }
+
+    #[test]
+    fn force_direct_resolve_failure_keeps_0x04_and_the_typed_timeout() {
+        // 强制直连的域名解析不出来：SOCKS5 仍回 0x04（host unreachable），但错误链里
+        // 保留 ResolveTimeout，HTTP 侧才能把它回成 504。
+        let e = anyhow::Error::from(ResolveTimeout)
+            .context("resolve 'x' timeout")
+            .context("domain 'x' is force-direct but cannot be resolved locally")
+            .context(Socks5ReplyError(0x04));
+        assert_eq!(rep_code_for(&e), 0x04);
+        assert!(e.downcast_ref::<ResolveTimeout>().is_some());
     }
 
     #[test]

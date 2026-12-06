@@ -94,6 +94,7 @@ cargo build --release --no-default-features --features "sniff-tls,sniff-http,geo
 | `sniff-http` | HTTP Host 嗅探（默认启用） |
 | `sniff-quic` | QUIC SNI 嗅探（默认启用） |
 | `geosite` | geosite.dat 分流支持（默认启用） |
+| `http-in` | 入站端口的混合 HTTP 代理（CONNECT + 明文 `http://`，默认启用）；关掉后 `socks5_listen` 只认 SOCKS5 |
 
 > 编译未开启某个 sniff feature 但配置中启用了对应嗅探时，启动会给出警告（不是编译错误）。
 

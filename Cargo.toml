@@ -12,9 +12,12 @@ description = "基于 TPROXY 的高性能透明代理，支持 GeoIP/geosite 智
 include = ["/src/**", "/Cargo.toml", "/README.md", "/LICENSE"]
 
 [features]
-default = [ "geosite", "sniff-quic", "sniff-http", "sniff-tls", "mimalloc" ]
+default = [ "geosite", "http-in", "sniff-quic", "sniff-http", "sniff-tls", "mimalloc" ]
 # default = [ ]
 geosite = ["dep:prost"]
+# socks5_listen 的混合 HTTP 代理侧（CONNECT + 明文 http:// 转发）。
+# 关掉后该端口只认 SOCKS5，非 0x05 首字节直接拒绝。
+http-in = []
 mimalloc = ["dep:mimalloc"]
 sniff-tls-common = []
 sniff-quic = ["dep:aes", "dep:aes-gcm", "dep:hkdf", "dep:sha2", "sniff-tls-common"]

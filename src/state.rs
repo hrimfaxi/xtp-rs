@@ -1345,19 +1345,33 @@ impl AppState {
 
         let listen_addr = listener.local_addr()?;
         // 两种状态都值得让人看见：无认证等于开放代理；有认证也挡不住旁路窥探，
-        // 因为 RFC 1929 的用户名/密码是明文传输的。
+        // 因为 RFC 1929 的用户名/密码（以及 HTTP 的 Basic）都是明文传输的。
         match self.socks5_in_credentials() {
             Some(_) => warn!(
                 addr = %listen_addr,
-                "SOCKS5 inbound listening with RFC 1929 auth; credentials are sent in \
-                 clear text, use an encrypted tunnel on untrusted networks"
+                "inbound proxy listening with auth (RFC 1929 for SOCKS5, Basic for HTTP); \
+                 credentials are sent in clear text, use an encrypted tunnel on untrusted networks"
             ),
             None => warn!(
                 addr = %listen_addr,
-                "SOCKS5 inbound listening WITHOUT auth; anyone who can reach this port \
-                 can use the proxy, restrict sources with a firewall"
+                "inbound proxy listening WITHOUT auth; anyone who can reach this port can use \
+                 the proxy, restrict sources with a firewall"
             ),
         }
+
+        // 混合模式是隐式的：同一个端口同时说两种协议，运维必须知道 HTTP 也开着，
+        // 否则「这里只开了 SOCKS5」的假设会让防火墙规则漏掉 HTTP 代理这条路。
+        #[cfg(feature = "http-in")]
+        info!(
+            addr = %listen_addr,
+            "inbound proxy accepts SOCKS5 and HTTP (CONNECT + plain http://) on the same port"
+        );
+        #[cfg(not(feature = "http-in"))]
+        info!(
+            addr = %listen_addr,
+            "inbound proxy is SOCKS5-only in this build (compiled without the `http-in` feature); \
+             non-SOCKS5 clients are rejected"
+        );
 
         let state = Arc::clone(self);
         self.socks5_in_listeners.spawn(|cancel| async move {

@@ -7,6 +7,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod cli;
 #[cfg(feature = "geosite")]
 mod geosite;
+#[cfg(feature = "http-in")]
+mod http_in;
 mod relay;
 mod sniff;
 mod socket_factory;
