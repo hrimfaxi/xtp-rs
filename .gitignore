@@ -11,3 +11,8 @@ to_llm_sh.sh
 .deploy.conf
 # 里面写着本机路由器清单
 /send_aarch64.sh
+
+# 本地跑覆盖率生成的产物（CI 里只在 runner 上用，不提交）
+lcov.info
+coverage.json
+coverage-summary.json

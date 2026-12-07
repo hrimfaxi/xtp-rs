@@ -6,6 +6,7 @@
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](./LICENSE)
 [![Release](https://github.com/hrimfaxi/xtp-rs/actions/workflows/release.yml/badge.svg)](https://github.com/hrimfaxi/xtp-rs/actions/workflows/release.yml)
+[![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/hrimfaxi/xtp-rs/badges/coverage.json)](https://github.com/hrimfaxi/xtp-rs/actions/workflows/coverage.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/hrimfaxi/xtp-rs)](https://github.com/hrimfaxi/xtp-rs/releases)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](./Cargo.toml)
 

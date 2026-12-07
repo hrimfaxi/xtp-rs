@@ -1,0 +1,109 @@
+name: Coverage
+
+on:
+  push:
+    branches: [ "master" ]
+  pull_request:
+    branches: [ "master" ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # 徽章 JSON 落在这个分支，README 的 endpoint 徽章指向它的 raw 地址。
+  # 单独开分支是为了不往 master 塞机器人提交。
+  BADGE_BRANCH: "badges"
+
+jobs:
+  coverage:
+    name: llvm-cov
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # master 上要把 coverage.json 推到 badges 分支
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: coverage-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            coverage-
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      # 必须走 dev profile：release profile 里 strip = true 会把 llvm-cov 需要的符号抹掉
+      - name: 跑测试并采集覆盖率
+        run: cargo llvm-cov --all-features --lcov --output-path lcov.info
+
+      - name: 生成汇总与徽章 JSON
+        run: |
+          set -euo pipefail
+          cargo llvm-cov report --json --summary-only --output-path coverage-summary.json
+          jq '
+            .data[0].totals.lines.percent as $p
+            | {
+                schemaVersion: 1,
+                label: "coverage",
+                message: ("\(($p * 10 | round) / 10)%"),
+                color: (if $p >= 90 then "brightgreen"
+                        elif $p >= 80 then "green"
+                        elif $p >= 70 then "yellowgreen"
+                        elif $p >= 60 then "yellow"
+                        elif $p >= 50 then "orange"
+                        else "red" end)
+              }
+          ' coverage-summary.json > coverage.json
+          jq -r '"行覆盖率 \(.data[0].totals.lines.covered)/\(.data[0].totals.lines.count)"' coverage-summary.json \
+            >> "$GITHUB_STEP_SUMMARY"
+          echo "徽章内容：$(jq -c . coverage.json)"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          retention-days: 14
+
+      # 只有 master 才更新徽章；PR 里绝不推送，否则任何人都能改徽章数字
+      - name: 更新徽章分支
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 用环境变量而不是 git -c：环境变量优先级高于任何 config，不会被本地/仓库配置盖掉
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          set -euo pipefail
+          url="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          tmp="$(mktemp -d)"
+          if git ls-remote --exit-code --heads "$url" "$BADGE_BRANCH" >/dev/null 2>&1; then
+            git clone --quiet --depth 1 --branch "$BADGE_BRANCH" "$url" "$tmp"
+          else
+            # 首次运行：分支还不存在，起一个空的孤立仓库，别把 master 的历史带进去
+            git init --quiet --initial-branch="$BADGE_BRANCH" "$tmp"
+            git -C "$tmp" remote add origin "$url"
+          fi
+          cp coverage.json "$tmp/coverage.json"
+          git -C "$tmp" add coverage.json
+          if git -C "$tmp" diff --cached --quiet; then
+            echo "覆盖率没变，跳过提交"
+            exit 0
+          fi
+          git -C "$tmp" commit -q -m "chore(coverage): $(jq -r .message coverage.json) 行覆盖率"
+          git -C "$tmp" push --quiet origin "HEAD:refs/heads/${BADGE_BRANCH}"
