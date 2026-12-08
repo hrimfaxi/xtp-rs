@@ -71,6 +71,19 @@ pub struct UpstreamConfig {
     /// 乘数因子，用于放大或缩小该 upstream 的动态分数。
     /// 必须 > 0.0，否则配置加载失败。
     pub gain: f64,
+    #[serde(default = "default_ipv6_capable")]
+    /// 该 upstream 所在服务器是否有 IPv6 出口。
+    ///
+    /// 只影响**目标是不带域名的 IPv6 字面量**的连接：这种连接只能按地址交给上游，
+    /// 没有 IPv6 出口的链路必然失败。目标带域名时不做这个过滤——由 upstream 自己
+    /// 解析，本开关不参与判断，但这也不保证 IPv4 回退。
+    ///
+    /// 读不出 SNI 的连接（ECH、非 TLS 协议、嗅探超时）拿不到域名，正好会走到上面
+    /// 那条路径；拒绝时连接以错误结束，日志里带出组名与目标地址。
+    ///
+    /// 这是声明而非探测：误填 `true` 只是继续白等一个隧道 RTT；误填 `false` 会把
+    /// 本来能通的 IPv6 字面量目标拒掉，比不写这个开关更严。
+    pub ipv6_capable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -830,6 +843,11 @@ pub fn default_gain() -> f64 {
     1.0
 }
 
+/// 默认假定 upstream 有 IPv6 出口：老配置没有这个键，行为必须保持不变。
+pub fn default_ipv6_capable() -> bool {
+    true
+}
+
 pub fn default_route_cache_ttl_secs() -> u64 {
     5
 }
@@ -973,7 +991,14 @@ impl Config {
             .map(|u| {
                 let groups = effective_groups(u.groups.as_deref());
                 let alias = effective_alias(u.alias.as_deref());
-                Upstream::new_with_alias(u.id.trim().to_string(), alias, u.addr, groups, u.gain)
+                Upstream::new_with_alias(
+                    u.id.trim().to_string(),
+                    alias,
+                    u.addr,
+                    groups,
+                    u.gain,
+                    u.ipv6_capable,
+                )
             })
             .collect();
 
@@ -1335,6 +1360,43 @@ pub fn warn_unknown_config_keys(config_str: &str, config: &Config) {
     }
 }
 
+/// `default` 组里是否有声明 `ipv6_capable` 的 upstream。
+///
+/// 按 `effective_groups` 判组而不是看 `groups` 字段：没写 `groups` 的上游属于
+/// default，这正是最常见的部署形态。
+fn default_group_has_ipv6_capable(config: &Config) -> bool {
+    config.upstream.iter().any(|u| {
+        u.ipv6_capable
+            && effective_groups(u.groups.as_deref())
+                .iter()
+                .any(|g| g == DEFAULT_STRATEGY_KEY)
+    })
+}
+
+/// `default` 组里没有任何声明 `ipv6_capable` 的 upstream 时告警。
+///
+/// 读不出 SNI 的连接（ECH、非 TLS 协议、嗅探超时）拿不到域名，分组只能落到
+/// `default`；这类连接一旦客户端选了 IPv6 目标，就只能按 IPv6 字面量交给上游，
+/// 而没有 IPv6 出口的链路会被直接拒绝。与其等第一条连接失败再去日志里翻，
+/// 不如启动时就说清楚——部署和改配置时能省一轮试错。
+///
+/// 不做"本机有没有公网 IPv6"的判定：TPROXY 在 prerouting 按目的地址拦截，
+/// 不要求转发节点自己持有全球 IPv6 地址（DHCPv6-PD 把前缀直接发给客户端的部署
+/// 就是这样），那个启发式两头都会判错。代价是纯 IPv4 路由器上也会看到这条告警，
+/// 属于已知噪音。
+///
+/// 启动与热重载时各调用一次。
+pub fn warn_if_default_has_no_ipv6(config: &Config) {
+    if config.upstream.is_empty() || default_group_has_ipv6_capable(config) {
+        return;
+    }
+    warn!(
+        "no upstream in the 'default' group declares ipv6_capable: connections whose SNI \
+         cannot be read (ECH, non-TLS, sniff timeout) lose the domain and are refused \
+         outright when the client picked an IPv6 target"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1386,6 +1448,7 @@ mod tests {
                 addr: "127.0.0.1:1080".parse().unwrap(),
                 groups: None,
                 gain: default_gain(),
+                ipv6_capable: true,
             }],
             upstream_switch_tolerance: 0,
             upstream_group_strategy: HashMap::new(),
@@ -1445,6 +1508,49 @@ mod tests {
         );
     }
 
+    /// 老配置没有这个键：必须默认 true，否则升级后 IPv6 目标会突然全部被拒。
+    #[test]
+    fn ipv6_capable_defaults_to_true() {
+        let toml = "[[upstream]]\nid = \"test\"\naddr = \"127.0.0.1:1080\"";
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert!(cfg.upstream[0].ipv6_capable);
+    }
+
+    #[test]
+    fn ipv6_capable_can_be_turned_off() {
+        let toml = "[[upstream]]\nid = \"test\"\naddr = \"127.0.0.1:1080\"\nipv6_capable = false";
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert!(!cfg.upstream[0].ipv6_capable);
+        let set = cfg.build_upstream_set().unwrap();
+        assert!(!set.group_has_ipv6_capable("default"));
+    }
+
+    /// 未写 groups 的上游属于 default，告警检查必须按 effective_groups 判定，
+    /// 否则会漏掉"只配了一条 upstream 且没写 groups"这种最常见的部署。
+    #[test]
+    fn default_group_ipv6_capability_counts_implicit_members() {
+        let toml = r#"
+[[upstream]]
+id = "v4-only"
+addr = "127.0.0.1:1080"
+ipv6_capable = false
+
+[[upstream]]
+id = "v6"
+addr = "127.0.0.1:1081"
+groups = ["office"]
+"#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert!(!default_group_has_ipv6_capable(&cfg));
+    }
+
+    #[test]
+    fn default_group_ipv6_capability_detects_implicit_default_member() {
+        let toml = "[[upstream]]\nid = \"v6\"\naddr = \"127.0.0.1:1080\"";
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert!(default_group_has_ipv6_capable(&cfg));
+    }
+
     #[test]
     fn deserialize_upstream_strategy_table() {
         let toml = r#"
@@ -1493,6 +1599,7 @@ addr = "127.0.0.1:1080"
             addr: "127.0.0.1:1080".parse().unwrap(),
             groups: Some(vec!["default".to_string(), "office".to_string()]),
             gain: default_gain(),
+            ipv6_capable: true,
         }];
 
         let set = cfg.build_upstream_set().unwrap();
@@ -1512,6 +1619,7 @@ addr = "127.0.0.1:1080"
                 addr: "127.0.0.1:1080".parse().unwrap(),
                 groups: None,
                 gain: default_gain(),
+                ipv6_capable: true,
             },
             UpstreamConfig {
                 id: "u2".into(),
@@ -1519,6 +1627,7 @@ addr = "127.0.0.1:1080"
                 addr: "127.0.0.1:1081".parse().unwrap(),
                 groups: None,
                 gain: default_gain(),
+                ipv6_capable: true,
             },
             UpstreamConfig {
                 id: "u3".into(),
@@ -1526,6 +1635,7 @@ addr = "127.0.0.1:1080"
                 addr: "127.0.0.1:1082".parse().unwrap(),
                 groups: None,
                 gain: default_gain(),
+                ipv6_capable: true,
             },
         ];
 
@@ -1619,6 +1729,7 @@ addr = "127.0.0.1:1080"
                 addr: "127.0.0.1:1080".parse().unwrap(),
                 groups: None,
                 gain: default_gain(),
+                ipv6_capable: true,
             }],
             ..minimal_config()
         };
@@ -1633,6 +1744,7 @@ addr = "127.0.0.1:1080"
                 addr: "127.0.0.1:1080".parse().unwrap(),
                 groups: None,
                 gain: default_gain(),
+                ipv6_capable: true,
             }],
             ..minimal_config()
         }
@@ -1767,6 +1879,7 @@ addr = "127.0.0.1:1080"
                     addr: "127.0.0.1:1".parse().unwrap(),
                     groups: None,
                     gain: default_gain(),
+                    ipv6_capable: true,
                 },
                 UpstreamConfig {
                     id: "dup".into(),
@@ -1774,6 +1887,7 @@ addr = "127.0.0.1:1080"
                     addr: "127.0.0.1:2".parse().unwrap(),
                     groups: None,
                     gain: default_gain(),
+                    ipv6_capable: true,
                 },
             ],
             ..minimal_config()
@@ -1802,6 +1916,7 @@ addr = "127.0.0.1:1080"
                 addr: "127.0.0.1:1080".parse().unwrap(),
                 groups: Some(vec![]),
                 gain: default_gain(),
+                ipv6_capable: true,
             }],
             ..minimal_config()
         };
@@ -1809,7 +1924,7 @@ addr = "127.0.0.1:1080"
         cfg.validate().unwrap();
         let set = cfg.build_upstream_set().unwrap();
         let picked = set
-            .pick_from_group("default")
+            .pick_from_group("default", false)
             .expect("空 groups 应回落到 default 并可选");
         assert_eq!(picked.groups, vec!["default".to_string()]);
     }
@@ -1850,6 +1965,7 @@ addr = "127.0.0.1:1080"
                 addr: "127.0.0.1:1080".parse().unwrap(),
                 groups: None,
                 gain: default_gain(),
+                ipv6_capable: true,
             }],
             ..minimal_config()
         };
@@ -1988,6 +2104,7 @@ addr = "127.0.0.1:1080"
                     addr: "127.0.0.1:1080".parse().unwrap(),
                     groups: None,
                     gain: 0.0,
+                    ipv6_capable: true,
                 }],
                 ..super::tests::minimal_config()
             };
@@ -2003,6 +2120,7 @@ addr = "127.0.0.1:1080"
                     addr: "127.0.0.1:1080".parse().unwrap(),
                     groups: None,
                     gain: -1.0,
+                    ipv6_capable: true,
                 }],
                 ..super::tests::minimal_config()
             };
@@ -2018,6 +2136,7 @@ addr = "127.0.0.1:1080"
                     addr: "127.0.0.1:1080".parse().unwrap(),
                     groups: None,
                     gain: f64::NAN,
+                    ipv6_capable: true,
                 }],
                 ..super::tests::minimal_config()
             };
@@ -2033,6 +2152,7 @@ addr = "127.0.0.1:1080"
                     addr: "127.0.0.1:1080".parse().unwrap(),
                     groups: None,
                     gain: f64::INFINITY,
+                    ipv6_capable: true,
                 }],
                 ..super::tests::minimal_config()
             };
@@ -2168,6 +2288,7 @@ alias = "香港-01"
             addr: "127.0.0.1:1081".parse().unwrap(),
             groups: None,
             gain: default_gain(),
+            ipv6_capable: true,
         });
         assert!(dup_id.validate().is_err());
 

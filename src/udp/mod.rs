@@ -429,6 +429,15 @@ impl UdpSession {
     }
 }
 
+/// 目标是否是不带域名的 IPv6 字面量。
+///
+/// 带 `sniffed_host` 时数据包按域名编码（见 `udp/session.rs` 的 `Socks5UdpTarget`），
+/// 由上游自己解析，与本地看到的地址族无关。这种情况必须排除在判定之外：否则已经
+/// 拿到域名的会话会被"组内没有 IPv6 出口"误拒，而它本来能正常工作。
+fn udp_target_is_ipv6_literal(sniffed_host: Option<&str>, target: SocketAddr) -> bool {
+    sniffed_host.is_none() && target.is_ipv6()
+}
+
 /// 在指定分组内尝试建立 SOCKS5 UDP ASSOCIATE：失败时惩罚该上游并在同组内换下一条，
 /// 全组失败后回退到 `default` 分组（跳过已经失败过的共享上游），与 TCP 选路保持一致。
 async fn connect_socks5_udp(state: &AppState, spec: &UdpSessionSpec) -> Result<Socks5UdpAssoc> {
@@ -440,13 +449,39 @@ async fn connect_socks5_udp(state: &AppState, spec: &UdpSessionSpec) -> Result<S
     );
     let mut failed: HashSet<String> = HashSet::new();
 
+    // 同 TCP：目标是不带域名的 IPv6 字面量时，没有 IPv6 出口的链路必然失败。
+    // 有 sniffed_host 时数据包按域名编码（见 udp/session.rs 的 Socks5UdpTarget），
+    // 由 upstream 自己解析，不受本地看到的地址族约束。
+    let ipv6_target = udp_target_is_ipv6_literal(spec.sniffed_host.as_deref(), key.target_addr)
+        .then_some(key.target_addr);
+
     loop {
+        if let Some(addr) = ipv6_target
+            && !state.upstreams.group_has_ipv6_capable(group)
+        {
+            if group == "default" {
+                bail!("no upstream in group 'default' has an IPv6 exit, cannot reach {addr}");
+            }
+            // 降级到 debug：这条按连接触发，且回退后多半能成功，打 warn 只会
+            // 淹掉真正说明原因的那条错误日志。
+            debug!(
+                group = %group,
+                kind = ?key.kind,
+                target = %addr,
+                "no upstream in group has an IPv6 exit, fallback to default"
+            );
+            group = "default";
+            continue;
+        }
+
         let up = if failed.is_empty() {
-            state.upstreams.pick_from_group(group)
+            state
+                .upstreams
+                .pick_from_group(group, ipv6_target.is_some())
         } else {
             state
                 .upstreams
-                .pick_excluding_many_from_group(group, &failed)
+                .pick_excluding_many_from_group(group, &failed, ipv6_target.is_some())
         };
 
         let up = match up {
@@ -1224,6 +1259,20 @@ fn connected_udp_recv_result(
 mod tests {
     use super::*;
     use session::UdpSessionKind;
+
+    /// 目标分类决定要不要施加"上游必须有 IPv6 出口"的约束。四个组合里只有
+    /// "无域名 + IPv6 地址"才该受约束：拿到域名的会话由上游自己解析，把它也
+    /// 拦下来会误拒本来能工作的连接。
+    #[test]
+    fn udp_target_is_ipv6_literal_only_without_domain() {
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v4: SocketAddr = "192.0.2.1:443".parse().unwrap();
+
+        assert!(udp_target_is_ipv6_literal(None, v6));
+        assert!(!udp_target_is_ipv6_literal(Some("example.com"), v6));
+        assert!(!udp_target_is_ipv6_literal(None, v4));
+        assert!(!udp_target_is_ipv6_literal(Some("example.com"), v4));
+    }
 
     /// 会话数到上限后只拒绝新 key：既有的 Ready/Creating 条目不受影响，
     /// 空出的位置由空闲 GC 释放。

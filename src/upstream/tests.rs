@@ -430,13 +430,105 @@ fn single_upstream_always_picked() {
     assert_eq!(picked.id, "a");
 }
 
+// ---------- ipv6_capable 分组能力查询 ----------
+
+fn ipv4_only_upstream(id: &str, groups: &[&str]) -> Arc<Upstream> {
+    Upstream::new_ipv4_only(
+        id,
+        "127.0.0.1:1080".parse().unwrap(),
+        groups.iter().map(|g| g.to_string()).collect(),
+        1.0,
+    )
+}
+
+#[test]
+fn group_has_ipv6_capable_true_when_any_member_declares_it() {
+    let items = vec![ipv4_only_upstream("v4", &["default"]), upstream("v6")];
+    let set = UpstreamSet::new(items, 0, 40, DEFAULT_QUIC_STALE_SECS, 0).unwrap();
+    assert!(set.group_has_ipv6_capable("default"));
+}
+
+#[test]
+fn group_has_ipv6_capable_false_when_all_members_are_ipv4_only() {
+    let items = vec![
+        ipv4_only_upstream("v4a", &["default"]),
+        ipv4_only_upstream("v4b", &["default"]),
+    ];
+    let set = UpstreamSet::new(items, 0, 40, DEFAULT_QUIC_STALE_SECS, 0).unwrap();
+    assert!(!set.group_has_ipv6_capable("default"));
+}
+
+/// 分组不存在时返回 true：那条路径由「组内没有可用链路」的既有分支处理，
+/// 这里抢先给出 IPv6 结论会掩盖真正的原因。
+#[test]
+fn group_has_ipv6_capable_true_for_unknown_group() {
+    let set = upstream_set(&["a"], 0);
+    assert!(set.group_has_ipv6_capable("nonexistent"));
+}
+
+/// 能力只看本组成员：别的组有 IPv6 出口不代表本组有。
+#[test]
+fn group_has_ipv6_capable_is_per_group() {
+    let items = vec![
+        ipv4_only_upstream("v4", &["default"]),
+        upstream_with_groups("v6", vec!["office".to_string()]),
+    ];
+    let set = UpstreamSet::new(items, 0, 40, DEFAULT_QUIC_STALE_SECS, 0).unwrap();
+    assert!(!set.group_has_ipv6_capable("default"));
+    assert!(set.group_has_ipv6_capable("office"));
+}
+
+/// 混合分组：目标是 IPv6 字面量时，没有 IPv6 出口的链路必须被完全排除，
+/// 不能只靠分数权重"少选"——它对该目标是必然失败，选中一次就是一次白等。
+#[test]
+fn ipv6_target_never_picks_ipv4_only_upstream() {
+    let items = vec![upstream("v6"), ipv4_only_upstream("v4", &["default"])];
+    let set = UpstreamSet::new(items, 0, 40, DEFAULT_QUIC_STALE_SECS, 0).unwrap();
+    for _ in 0..200 {
+        assert_eq!(set.pick_from_group("default", true).unwrap().id, "v6");
+    }
+}
+
+/// 有能力的那条被 exclude 掉之后不能退回去选没能力的链路，
+/// 否则「组内换一条重试」会把同一个必然失败再走一遍。
+#[test]
+fn ipv6_target_returns_none_when_capable_upstreams_excluded() {
+    let items = vec![upstream("v6"), ipv4_only_upstream("v4", &["default"])];
+    let set = UpstreamSet::new(items, 0, 40, DEFAULT_QUIC_STALE_SECS, 0).unwrap();
+    let mut excluded = HashSet::new();
+    excluded.insert("v6".to_string());
+    assert!(
+        set.pick_excluding_many_from_group("default", &excluded, true)
+            .is_none()
+    );
+    // 同一个 exclude 集合，非 IPv6 目标时那条链路依然可选
+    assert!(
+        set.pick_excluding_many_from_group("default", &excluded, false)
+            .is_some()
+    );
+}
+
+/// 「全组都在冷却就用完整池」的兜底不能把没有 IPv6 出口的链路放回来：
+/// 冷却说的是"刚失败过先别用"，与"物理上到不了"是两回事。
+#[test]
+fn ipv6_filter_is_not_defeated_by_penalty_fallback() {
+    let v6 = upstream("v6");
+    let v4 = ipv4_only_upstream("v4", &["default"]);
+    v6.penalize();
+    v4.penalize();
+    let set = UpstreamSet::new(vec![v6, v4], 0, 40, DEFAULT_QUIC_STALE_SECS, 0).unwrap();
+    for _ in 0..50 {
+        assert_eq!(set.pick_from_group("default", true).unwrap().id, "v6");
+    }
+}
+
 #[test]
 fn pick_excluding_many_single_returns_none() {
     let set = upstream_set(&["a"], 0);
     let mut excluded = HashSet::new();
     excluded.insert("a".to_string());
     assert!(
-        set.pick_excluding_many_from_group("default", &excluded)
+        set.pick_excluding_many_from_group("default", &excluded, false)
             .is_none()
     );
 }
@@ -447,7 +539,7 @@ fn pick_excluding_many_removes_matching() {
     let mut excluded = HashSet::new();
     excluded.insert("a".to_string());
     let picked = set
-        .pick_excluding_many_from_group("default", &excluded)
+        .pick_excluding_many_from_group("default", &excluded, false)
         .unwrap();
     assert_eq!(picked.id, "b");
 }
@@ -460,7 +552,7 @@ fn pick_excluding_many_excludes_all() {
     excluded.insert("b".to_string());
     excluded.insert("c".to_string());
     assert!(
-        set.pick_excluding_many_from_group("default", &excluded)
+        set.pick_excluding_many_from_group("default", &excluded, false)
             .is_none()
     );
 }
@@ -529,7 +621,7 @@ fn upstream_with_groups(id: &str, groups: Vec<String>) -> Arc<Upstream> {
 #[test]
 fn pick_from_group_nonexistent_returns_none() {
     let set = upstream_set(&["a", "b"], 0);
-    assert!(set.pick_from_group("nonexistent").is_none());
+    assert!(set.pick_from_group("nonexistent", false).is_none());
 }
 
 #[test]
@@ -555,10 +647,10 @@ fn pick_from_group_sticky_isolated() {
         cur.insert("office".to_string(), Some("c".to_string()));
     }
 
-    let picked_default = set.pick_from_group("default").unwrap();
+    let picked_default = set.pick_from_group("default", false).unwrap();
     assert_eq!(picked_default.id, "a");
 
-    let picked_office = set.pick_from_group("office").unwrap();
+    let picked_office = set.pick_from_group("office", false).unwrap();
     assert_eq!(picked_office.id, "c");
 }
 
@@ -570,7 +662,7 @@ fn strategies(pairs: &[(&str, UpstreamStrategy)]) -> HashMap<String, UpstreamStr
 
 fn strategy_pick_seq(set: &UpstreamSet, group: &str, n: usize) -> Vec<String> {
     (0..n)
-        .map(|_| set.pick_from_group(group).unwrap().id.clone())
+        .map(|_| set.pick_from_group(group, false).unwrap().id.clone())
         .collect()
 }
 
@@ -614,7 +706,7 @@ fn rr_cursor_does_not_advance_on_single_candidate() {
     let c = set.find_by_id("c").unwrap();
     a.penalize_by_health();
     c.penalize_by_health();
-    let picked = set.pick_from_group("default").unwrap();
+    let picked = set.pick_from_group("default", false).unwrap();
     assert_eq!(picked.id, "b");
     a.clear_health_penalty();
     c.clear_health_penalty();

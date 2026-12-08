@@ -43,13 +43,46 @@ async fn try_connect_socks5_group(
     // REP（0x05 connection refused 等），否则客户端只能看到笼统的 0x01。
     let mut last_target_error: Option<anyhow::Error> = None;
 
+    // 目标是 IPv6 字面量时，没有 IPv6 出口的链路必然要等一个隧道 RTT 才以零字节
+    // 失败。组内一条都没有就直接报错：换哪条都一样，逐条重试只是把同样的等待
+    // 重复一遍。目标带域名时由 upstream 自己解析，不在此列。
+    let ipv6_target = match target {
+        TcpUpstreamTarget::Socks5Ip(addr) if addr.is_ipv6() => Some(addr),
+        _ => None,
+    };
+
     loop {
+        if let Some(addr) = ipv6_target
+            && !state.upstreams.group_has_ipv6_capable(group)
+        {
+            if group == "default" {
+                // 优先抛出之前已经拿到的目标级错误（例如 SOCKS5 REP 0x05）：它比
+                // "组内没有 IPv6 出口"更具体，socks5_in 要靠它决定回给客户端的 REP，
+                // 换成笼统错误会让客户端只收到 0x01。
+                return Err(last_target_error.unwrap_or_else(|| {
+                    anyhow!("no upstream in group 'default' has an IPv6 exit, cannot reach {addr}")
+                }));
+            }
+            // 降级到 debug：这条按连接触发，且回退后多半能成功，打 warn 只会
+            // 淹掉真正说明原因的那条错误日志。
+            debug!(
+                group = %group,
+                target = %addr,
+                "no upstream in group has an IPv6 exit, fallback to default"
+            );
+            group = "default";
+            failed.clear();
+            continue;
+        }
+
         let up = if failed.is_empty() {
-            state.upstreams.pick_from_group(group)
+            state
+                .upstreams
+                .pick_from_group(group, ipv6_target.is_some())
         } else {
             state
                 .upstreams
-                .pick_excluding_many_from_group(group, &failed)
+                .pick_excluding_many_from_group(group, &failed, ipv6_target.is_some())
         };
 
         let up = match up {
@@ -1440,6 +1473,41 @@ addr = "{upstream_addr}"
 
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    /// 回归：office 组唯一支持 IPv6 的上游回了目标级错误（0x05），回退到 default
+    /// 后 default 又没有支持 IPv6 的上游。这时必须抛出已经拿到的 0x05，而不是笼统
+    /// 的"组内没有 IPv6 出口"——socks5_in 靠这个码决定回给客户端的 REP，丢了就只
+    /// 能退化成 0x01 general failure。
+    #[tokio::test]
+    async fn ipv6_target_keeps_target_error_when_default_lacks_capability() {
+        let (refusing_addr, _hits) = spawn_refusing_fake_socks5().await;
+        let state = Arc::new(AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+
+[[upstream]]
+id = "office-v6"
+addr = "{refusing_addr}"
+groups = ["office"]
+
+[[upstream]]
+id = "default-v4"
+addr = "127.0.0.1:1"
+ipv6_capable = false
+"#
+        )));
+
+        let target = TcpUpstreamTarget::Socks5Ip("[2001:db8::1]:443".parse().unwrap());
+        let err = try_connect_socks5_group(&target, &state, "office", None)
+            .await
+            .expect_err("office 与 default 都没有可用的 IPv6 链路，必须失败");
+
+        let reply = err
+            .downcast_ref::<crate::socks5::Socks5ReplyError>()
+            .expect("应保留上游返回的目标级错误，而不是换成 IPv6 能力错误");
+        assert_eq!(reply.0, 0x05);
     }
 
     #[tokio::test]

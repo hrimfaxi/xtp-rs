@@ -309,18 +309,32 @@ impl UpstreamSet {
 
     #[cfg(test)]
     pub fn pick(&self) -> Option<Arc<Upstream>> {
-        self.pick_from_group("default")
+        self.pick_from_group("default", false)
     }
 
-    pub fn pick_from_group(&self, group: &str) -> Option<Arc<Upstream>> {
+    /// 组内是否有声明支持 IPv6 的 upstream。
+    ///
+    /// 组不存在时返回 `true`：那条路径由常规的「组内没有可用链路」分支处理，
+    /// 这里不该抢先给出 IPv6 相关的结论。
+    pub fn group_has_ipv6_capable(&self, group: &str) -> bool {
+        match self.groups.get(group) {
+            Some(items) => items.iter().any(|u| u.ipv6_capable),
+            None => true,
+        }
+    }
+
+    /// `target_is_ipv6`：目标是否是不带域名的 IPv6 字面量。为真时只从声明
+    /// `ipv6_capable` 的链路里选。
+    pub fn pick_from_group(&self, group: &str, target_is_ipv6: bool) -> Option<Arc<Upstream>> {
         let items = self.groups.get(group)?;
-        self.pick_in_group(items, group, None)
+        self.pick_in_group(items, group, None, target_is_ipv6)
     }
 
     pub fn pick_excluding_many_from_group(
         &self,
         group: &str,
         exclude: &HashSet<String>,
+        target_is_ipv6: bool,
     ) -> Option<Arc<Upstream>> {
         let items = self.groups.get(group)?;
         let candidates: Vec<_> = items
@@ -331,12 +345,12 @@ impl UpstreamSet {
         if candidates.is_empty() {
             return None;
         }
-        self.pick_in_group(&candidates, group, None)
+        self.pick_in_group(&candidates, group, None, target_is_ipv6)
     }
 
-    /// 组内选路入口：先按 penalize 冷却过滤候选，再按该分组的策略分派。
+    /// 组内选路入口：先按 IPv6 能力与 penalize 冷却过滤候选，再按该分组的策略分派。
     ///
-    /// 过滤只做一次、对全部策略生效：依赖分数的策略本来就会因为分数被打回
+    /// 冷却过滤只做一次、对全部策略生效：依赖分数的策略本来就会因为分数被打回
     /// DEFAULT_SCORE 而少选失败链路，但忽略分数的策略同样需要"刚失败过就先别用"。
     /// 组内只剩被 penalize 的链路时不做过滤，避免整组不可用。
     /// `exclude_ctx` 仅用于 debug 日志区分调用来源。
@@ -345,6 +359,7 @@ impl UpstreamSet {
         items: &[Arc<Upstream>],
         group: &str,
         exclude_ctx: Option<&str>,
+        target_is_ipv6: bool,
     ) -> Option<Arc<Upstream>> {
         if items.is_empty() {
             debug!(
@@ -355,6 +370,29 @@ impl UpstreamSet {
             return None;
         }
 
+        // 目标是 IPv6 字面量时，没有 IPv6 出口的链路直接出局。这一步刻意放在冷却
+        // 过滤之前，也不参与"全组都在冷却就用完整池"的兜底：它表达的是物理上到
+        // 不了，与"刚失败过先别用"不是一回事。过滤后为空时返回 None，交给调用方
+        // 的「组内没有可用链路」分支 —— 整组都没能力的情况由调用方用
+        // group_has_ipv6_capable 提前报错，这里只剩"有能力的都被 exclude 排掉了"。
+        //
+        // 不需要过滤时借用原切片，避免每条连接多一次分配。
+        let filtered: Vec<Arc<Upstream>>;
+        let pool: &[Arc<Upstream>] = if target_is_ipv6 {
+            filtered = items.iter().filter(|u| u.ipv6_capable).cloned().collect();
+            if filtered.is_empty() {
+                debug!(
+                    group = %group,
+                    exclude_ctx = ?exclude_ctx,
+                    "pick: no remaining upstream declares ipv6_capable"
+                );
+                return None;
+            }
+            &filtered
+        } else {
+            items
+        };
+
         let strategy = self.strategy_for(group);
         // 避让判定走单调时钟，与 penalize() 的计时基准一致
         let now = mono_ms();
@@ -362,8 +400,8 @@ impl UpstreamSet {
         // 每个候选只读一次冷却状态：先数一遍再过滤一遍会让两次读取之间被别的任务
         // 改掉的链路漏进第二次过滤，得到一个空候选池（随后随机取 0 下标会 panic）。
         let mut penalized = 0usize;
-        let mut healthy: Vec<Arc<Upstream>> = Vec::with_capacity(items.len());
-        for up in items {
+        let mut healthy: Vec<Arc<Upstream>> = Vec::with_capacity(pool.len());
+        for up in pool {
             if up.is_penalized_at(now) {
                 penalized += 1;
             } else {
@@ -381,7 +419,7 @@ impl UpstreamSet {
             self.pick_by_strategy(&healthy, group, exclude_ctx, strategy)
         } else {
             // 没有冷却链路，或全组都在冷却：用完整候选池，避免整组不可用
-            self.pick_by_strategy(items, group, exclude_ctx, strategy)
+            self.pick_by_strategy(pool, group, exclude_ctx, strategy)
         };
 
         self.commit_pick(group, &chosen);

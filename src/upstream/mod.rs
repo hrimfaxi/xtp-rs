@@ -127,6 +127,9 @@ pub struct Upstream {
     pub addr: SocketAddr,
     pub groups: Vec<String>,
     pub gain: f64,
+    /// 该 upstream 所在服务器是否有 IPv6 出口。目标是 IPv6 字面量时，为 `false`
+    /// 的链路不会得到拨号机会。配置加载后不再变化，因此无需原子类型。
+    pub ipv6_capable: bool,
 
     registry: std::sync::Mutex<Vec<(Weak<()>, Arc<FdSample>)>>,
 
@@ -187,7 +190,18 @@ impl Upstream {
         groups: Vec<String>,
         gain: f64,
     ) -> Arc<Self> {
-        Self::new_with_alias(id, None, addr, groups, gain)
+        Self::new_with_alias(id, None, addr, groups, gain, true)
+    }
+
+    /// 测试便捷构造：声明该 upstream 没有 IPv6 出口。
+    #[cfg(test)]
+    pub fn new_ipv4_only(
+        id: impl Into<String>,
+        addr: SocketAddr,
+        groups: Vec<String>,
+        gain: f64,
+    ) -> Arc<Self> {
+        Self::new_with_alias(id, None, addr, groups, gain, false)
     }
 
     pub fn new_with_alias(
@@ -196,6 +210,7 @@ impl Upstream {
         addr: SocketAddr,
         groups: Vec<String>,
         gain: f64,
+        ipv6_capable: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             id: id.into(),
@@ -204,6 +219,7 @@ impl Upstream {
             addr,
             groups,
             gain,
+            ipv6_capable,
             tcp_score: AtomicU32::new(DEFAULT_SCORE),
             tcp_score_initialized: AtomicBool::new(false),
             quic_uplink_score: AtomicU32::new(DEFAULT_SCORE),

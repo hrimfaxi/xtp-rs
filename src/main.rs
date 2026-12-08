@@ -33,7 +33,10 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Registry, reload};
 
-use crate::cli::{Cli, Config, ProxyMode, unknown_config_keys, warn_unknown_config_keys};
+use crate::cli::{
+    Cli, Config, ProxyMode, unknown_config_keys, warn_if_default_has_no_ipv6,
+    warn_unknown_config_keys,
+};
 use crate::state::AppState;
 use crate::upstream::run_upstream_stats_listener;
 use crate::util::TaskGuard;
@@ -102,6 +105,7 @@ async fn main() -> Result<()> {
 
     warn_if_half_close_timeout_disabled_by_splice(&config);
     warn_unknown_config_keys(&config_str, &config);
+    warn_if_default_has_no_ipv6(&config);
 
     // 在创建监听套接字与启动后台任务前先注册 SIGINT / SIGTERM 处理器：
     // 即使服务管理器在启动途中立刻发送 SIGTERM，信号也会被 tokio 信号队列缓存，
@@ -263,6 +267,7 @@ async fn reload_config(state: Arc<ArcSwap<AppState>>) -> Result<()> {
     config.validate()?;
     check_reload_stats_socket_mode(old_stats_mode, config.stats_socket_mode)?;
     warn_unknown_config_keys(&config_str, &config);
+    warn_if_default_has_no_ipv6(&config);
     // 提前校验 log filter，失败时旧 generation 不动
     let new_filter = build_env_filter(&config)?;
     let new_arc = Arc::new(AppState::build(config, path.clone()).await?);
