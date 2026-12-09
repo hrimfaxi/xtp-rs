@@ -472,11 +472,19 @@ fi
 # 3. nftables 透明代理规则
 # -------------------------------------------------------------------------
 # tproxy / socket 是 nft 表达式，分别由内核模块 nft_tproxy / nft_socket 提供；
-# 缺模块时整张表加载失败。先尝试加载，失败则提示安装对应 kmod 包。
+# 缺模块时整张表加载失败。先尝试加载，失败则提示。
+#
+# 下面的 modprobe 只在 procd（OpenWrt）或手工 root 执行时有效。systemd 部署下
+# 本脚本由 xtp-rs.service 的 ExecStartPost 调用，继承该服务的沙盒：capabilities
+# 里没有 CAP_SYS_MODULE、NoNewPrivileges=yes、SystemCallFilter 屏蔽 @privileged，
+# 加载模块必然失败。故 systemd 需靠 /etc/modules-load.d/xtp-rs.conf 预加载，
+# 报错时把这条路指出来，否则只会看到"装包"这一条误导性提示。
 for _mod in nft_tproxy nft_socket; do
   [ -d "/sys/module/$_mod" ] || modprobe "$_mod" 2>/dev/null || true
   if [ ! -d "/sys/module/$_mod" ]; then
     echo "xtp-rs: kernel module $_mod not available, install kmod-nft-${_mod#nft_}" >&2
+    echo "xtp-rs:   already installed? preload it: echo $_mod >> /etc/modules-load.d/xtp-rs.conf && modprobe $_mod" >&2
+    echo "xtp-rs:   (this script cannot modprobe on systemd: the unit sandbox has no CAP_SYS_MODULE)" >&2
     exit 1
   fi
 done

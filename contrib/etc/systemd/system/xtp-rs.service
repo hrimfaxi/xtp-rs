@@ -6,6 +6,21 @@ Wants=network-online.target
 ConditionFileIsExecutable=/usr/bin/xtp-rs
 ConditionFileNotEmpty=/etc/xtp-rs/config.toml
 
+# ========== 启动频率限制 ==========
+# 这两个键属于 [Unit]，写进 [Service] 会被 systemd 忽略（退回默认的
+# StartLimitIntervalSec=10s），配错会表现为"刚重启几次就再也不起来"。
+#
+# 语义：1 小时内最多 5 次启动尝试，首次启动也计入，故实际最多 4 次重启。
+# 达到上限后单元停在 failed，不会在窗口过期后自动恢复，需
+# `systemctl reset-failed xtp-rs && systemctl start xtp-rs`。
+#
+# 注意这与 OpenWrt 的 `procd respawn 3600 5 0` 并不等价：procd 的第三个参数
+# 是重试上限，0 表示无上限（见 procd service/instance.c 中
+# `respawn_retry > 0` 才判定 crash loop），即路由器上会一直重试。
+# 若希望 systemd 侧也无限重试，改成 StartLimitIntervalSec=0 并删掉 StartLimitBurst。
+StartLimitIntervalSec=3600
+StartLimitBurst=5
+
 [Service]
 Type=simple
 
@@ -21,6 +36,10 @@ ExecStart=/usr/bin/xtp-rs -c /etc/xtp-rs/config.toml
 
 # ========== 启动后延迟执行 setup ==========
 # 主进程就绪后等待 0.5s 再添加透明代理规则
+# 注意：setup 运行在本服务的沙盒内（见下方 DynamicUser / NoNewPrivileges /
+# CapabilityBoundingSet / SystemCallFilter），它无法 modprobe 加载 nft_tproxy、
+# nft_socket。这两个模块须由 /etc/modules-load.d/xtp-rs.conf 在开机时预加载，
+# 别改成 ExecStartPre=modprobe —— Exec* 共享同一沙盒，一样会被 SIGSYS 杀掉。
 ExecStartPost=/bin/sh -c 'sleep 0.5; exec /usr/libexec/xtp-rs/setup-xtp-rs.sh'
 
 # ========== 停止时先清理规则再停进程 ==========
@@ -30,12 +49,10 @@ ExecStop=/usr/libexec/xtp-rs/unsetup-xtp-rs.sh
 # ========== Reload = HUP 信号 ==========
 ExecReload=/bin/kill -HUP $MAINPID
 
-# ========== 自动重启（对应 procd respawn 3600 5 0）==========
+# ========== 自动重启 ==========
+# 重启次数上限在 [Unit] 段的 StartLimitIntervalSec / StartLimitBurst
 Restart=on-failure
 RestartSec=5s
-# 3600秒内最多重启5次，超过则放弃
-StartLimitIntervalSec=3600
-StartLimitBurst=5
 
 # ========== 文件描述符限制 ==========
 LimitNOFILE=1048576
