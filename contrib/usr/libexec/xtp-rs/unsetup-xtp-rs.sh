@@ -22,3 +22,8 @@ del_ip6_route "$XTP_TABLE_ID"
 
 # 3. 删除 nftables 表
 del_nft_table "$XTP_TABLE_NAME"
+
+# 4. 删除上报 socket 的宿主目录（由 setup-xtp-rs.sh 创建）。
+# rmdir 而不是 rm -rf：目录里若还有 xtp-rs 留下的 socket，说明进程没干净退出，
+# 此时留给使用者判断，别在这里连数据一起删掉。
+rmdir /run/xtp-rs 2>/dev/null || true

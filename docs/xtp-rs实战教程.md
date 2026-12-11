@@ -436,7 +436,7 @@ xtp-rs 给每条上游维护一个 0–1000 的动态分，来自两个信息源
 | 10 MiB/s | 800 |
 | ≥ 50 MiB/s | 1000 |
 
-**② QUIC 探针分（被动接收）**：ShadowQUIC 提供 RESTful API 暴露链路质量（RTT、丢包率、MTU），无需任何修改。配套的 `xtp-stats-reporter` daemon（`contrib/usr/libexec/xtp-rs/stats_reporter.sh`）对每个出站逐个"用 probe 端点喂流量 → 取 `/api/v1/outbounds` 读采样 → 上报"，通过本地 Unix 数据报 socket `/tmp/xtp-rs-report.sock` 以 JSON 格式发给 xtp-rs：
+**② QUIC 探针分（被动接收）**：ShadowQUIC 提供 RESTful API 暴露链路质量（RTT、丢包率、MTU），无需任何修改。配套的 `xtp-stats-reporter` daemon（`contrib/usr/libexec/xtp-rs/stats_reporter.sh`）对每个出站逐个"用 probe 端点喂流量 → 取 `/api/v1/outbounds` 读采样 → 上报"，通过本地 Unix 数据报 socket `/run/xtp-rs/report.sock` 以 JSON 格式发给 xtp-rs：
 
 ```json
 {"upstream_id": "vultr_p20808", "peer": "1234", "rtt_ms": 152.3, "loss_rate": 0.37, "mtu": 1280, "link": "downlink"}

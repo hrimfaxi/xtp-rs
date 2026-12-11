@@ -218,7 +218,7 @@ XTP_TCP_PORTS="80 443" XTP_BYPASS_CHNROUTE=1 /usr/libexec/xtp-rs/setup-xtp-rs.sh
 
 ## 五、xtp-stats-reporter（ShadowQUIC 性能上报）
 
-`xtp-stats-reporter` 是 **ShadowQUIC 专用**的性能上报 daemon：它采集 ShadowQUIC 的链路质量（RTT、丢包率、MTU），通过本地 Unix 数据报 socket（`/tmp/xtp-rs-report.sock`）以 JSON 上报给 xtp-rs，供上游动态评分使用。无需修改 ShadowQUIC。机制详见 [工作原理](./工作原理.md#五上游动态评分机制)。
+`xtp-stats-reporter` 是 **ShadowQUIC 专用**的性能上报 daemon：它采集 ShadowQUIC 的链路质量（RTT、丢包率、MTU），通过本地 Unix 数据报 socket（`/run/xtp-rs/report.sock`）以 JSON 上报给 xtp-rs，供上游动态评分使用。无需修改 ShadowQUIC。机制详见 [工作原理](./工作原理.md#五上游动态评分机制)。
 
 ### 5.1 取数方式（仅 RESTful API）
 

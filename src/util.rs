@@ -95,7 +95,7 @@ pub fn half_close_grace(secs: u64) -> Option<Duration> {
 
 /// `tcp_relay_half_close_timeout_total`：半关闭静默超时回收次数。
 ///
-/// xtp-rs 没有 metrics 框架，`/tmp/xtp-rs-report.sock` 是只收不发的上报入口，
+/// xtp-rs 没有 metrics 框架，`/run/xtp-rs/report.sock` 是只收不发的上报入口，
 /// 因此计数器以进程内原子量暴露，由调用方在触发时打 WARN 日志，便于长期监控
 /// 泄漏速率。用 `portable_atomic` 是因为 32 位 MIPS 没有原生 64 位原子。
 static TCP_RELAY_HALF_CLOSE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);

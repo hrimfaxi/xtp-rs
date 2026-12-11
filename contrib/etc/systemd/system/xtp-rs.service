@@ -64,9 +64,25 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 
+# 上游质量上报 socket 的宿主目录（默认 /run/xtp-rs/report.sock）。
+# 由 systemd 创建并在服务停止时删除；不配的话 ProtectSystem=strict 下
+# 服务无法在 /run 下建目录，stats listener 会在 bind 时报 ENOENT。
+# PrivateTmp=yes 隔离的只是 /tmp，/run 不受影响，独立运行的上报进程
+# 因而能看到这个 socket。
+#
+# 属主是 DynamicUser 分到的动态 uid，不需要改成别的用户：socket 本体由
+# xtp-rs 自己创建，上报进程只需目录的 x 权限（0755 已满足）+ socket 的
+# w 权限（stats_socket_mode，默认 0o666）。OpenWrt 侧不同——那里目录由
+# root 建、进程是 nobody，所以 init 脚本会显式 chown。
+RuntimeDirectory=xtp-rs
+RuntimeDirectoryMode=0755
+
 # 只读路径（对应 procd_add_jail_mount）
+# /etc/tsubamegaeshi-rs 是可选目录（OpenWrt 下用符号链接共享 geosite.dat），
+# 通用 Linux 上通常不存在：加 `-` 前缀，缺失时跳过而不是让单元在命名空间
+# 初始化阶段报 226/NAMESPACE 起不来。
 ReadOnlyPaths=/etc/xtp-rs \
-              /etc/tsubamegaeshi-rs \
+              -/etc/tsubamegaeshi-rs \
               /usr/libexec/xtp-rs \
               /usr/bin/xtp-rs
 

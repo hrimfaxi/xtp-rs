@@ -326,7 +326,18 @@ quic_weight = 40
 # 默认值：2。
 # relative_rescore_interval_secs = 2
 
-# 上游质量上报 Unix socket（/tmp/xtp-rs-report.sock）的文件权限（TOML 八进制，仅启动时生效，不支持 SIGHUP 热重载）。
+# 上游质量上报 Unix socket 的路径。
+# 父目录不会自动创建：systemd 侧靠 RuntimeDirectory=，OpenWrt 侧靠 init 脚本
+# （setup-xtp-rs.sh 也会兜一次）。stats_reporter.sh 的 SOCKET 必须指向同一路径。
+# 改这个值要确认：两侧看到的是同一个文件（PrivateTmp / ujail 会让同名路径分叉），
+# 父目录对 xtp-rs 的运行用户可写，且不能被非信任用户改动——共享可写目录（如 /tmp）
+# 里的 socket 可能被别的进程解链接或抢先占位，监听还活着但上报已经进不来。
+# 上报端只需要目录的 x 权限和 socket 的 w 权限，用专用目录不牺牲任何能力。
+# 绑不上只打 error 日志并放弃监听，不影响代理。
+# 默认值：/run/xtp-rs/report.sock
+# stats_socket_path = "/run/xtp-rs/report.sock"
+
+# 上游质量上报 Unix socket（stats_socket_path）的文件权限（TOML 八进制，仅启动时生效，不支持 SIGHUP 热重载）。
 # 默认值：0o666（兼容 OpenWrt ujail 与跨用户上报）；多用户 Linux 可按需收紧如 0o660 / 0o600。
 # stats_socket_mode = 0o666
 

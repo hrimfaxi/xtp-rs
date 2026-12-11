@@ -1,6 +1,10 @@
 #!/bin/sh /etc/rc.common
 
 USE_PROCD=1
+# 必须晚于 xtp-rs（START=98）：上报目录 /run/xtp-rs 在 xtp-rs 的
+# start_service 里创建，本脚本先跑只会拿到"socket 不存在"的失败计数。
+# START 只能用两位数字：rc.common 直接拼 S${START}${name}，三位数会
+# 落进 S100* 这种不参与两位序的链接名，实际启动顺序不可控。
 START=99
 STOP=10
 

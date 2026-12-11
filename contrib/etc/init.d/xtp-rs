@@ -1,6 +1,6 @@
 #!/bin/sh /etc/rc.common
 
-START=99
+START=98
 STOP=10
 USE_PROCD=1
 STARTUP_DELAY=10
@@ -20,6 +20,17 @@ start_service() {
   # 1. 启动主进程（procd 管理）
   procd_open_instance
 
+  # 上游质量上报 socket 的宿主目录（xtp-rs 默认绑 /run/xtp-rs/report.sock）。
+  # 必须在下面 procd_close_instance 之前建好，不能等 setup-xtp-rs.sh：
+  # 那个脚本要等实例起来之后才跑，而主进程启动时就会去 bind，目录不存在
+  # 直接 ENOENT，监听任务 return 后本次启动不会再重建。
+  #
+  # 放在 ujail 判断之外：不启用 ujail 的部署同样需要这个目录，只是不需要
+  # 挂载。属主在下面按运行用户分别处理。
+  if ! mkdir -p /run/xtp-rs 2>/dev/null; then
+    logger -t "xtp-rs" "WARNING: cannot create /run/xtp-rs, upstream stats socket unavailable"
+  fi
+
   if [ -x /sbin/ujail ] && [ -e /etc/capabilities/xtp-rs.json ]; then
     procd_add_jail xtp-rs ronly requirejail
     procd_set_param capabilities /etc/capabilities/xtp-rs.json
@@ -30,6 +41,24 @@ start_service() {
     procd_add_jail_mount /etc/tsubamegaeshi-rs
     procd_add_jail_mount /usr/local/xray
     procd_add_jail_mount_rw /tmp
+    # /run 在 OpenWrt 上是 tmpfs 且不在 jail 默认挂载里，不挂的话 xtp-rs 在
+    # jail 内看不到上面刚建的目录。
+    #
+    # 挂载必须在目录存在之后声明：ujail 在 procd_close_instance 时按清单建
+    # 沙盒，缺的挂载点直接跳过。
+    #
+    # 属主必须是 nobody：root 建的 root:root 0755 目录 nobody 写不进去，
+    # bind 会 EACCES。可写挂载不改变目录权限，stats_socket_mode 也只管
+    # socket 本体，都救不了。
+    chown nobody:nogroup /run/xtp-rs 2>/dev/null ||
+      logger -t "xtp-rs" "WARNING: cannot chown /run/xtp-rs to nobody, upstream stats socket may fail to bind"
+    procd_add_jail_mount_rw /run/xtp-rs
+  else
+    # 非 jail：进程以 root 运行。目录若被旧版本（或手工执行过的旧 setup）
+    # 改成了 nobody 属主，root 虽仍能写，但低权限进程也能删改里面的 socket。
+    # 改回 root，避免长期保留这种状态。
+    chown root:root /run/xtp-rs 2>/dev/null ||
+      logger -t "xtp-rs" "WARNING: cannot chown /run/xtp-rs to root"
   fi
 
   # mimalloc arena 地址空间预留：默认 1G 对 256M 内存的路由器过于激进。

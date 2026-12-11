@@ -680,13 +680,33 @@ pub struct Config {
     pub route_cache_max: usize,
 
     #[serde(default = "default_stats_socket_mode")]
-    /// 上游质量上报 Unix socket（`/tmp/xtp-rs-report.sock`）的文件权限（八进制）。
+    /// 上游质量上报 Unix socket（`stats_socket_path`）的文件权限（八进制）。
     ///
     /// 默认 `0o666`：兼容 OpenWrt `ujail`（`nobody` 运行）及不同用户下的上报进程，
     /// 同时去掉对 socket 无意义的执行位 `+x`。多用户 Linux 主机可按需在配置中用
     /// TOML 八进制字面量收紧（如 `stats_socket_mode = 0o660` 或 `0o600`）。
     /// 允许范围：`0o001..=0o777`（十进制误写如 `666`/`600` 会因超过 `0o777` 被拒绝）。
     pub stats_socket_mode: u32,
+
+    #[serde(default = "default_stats_socket_path")]
+    /// 上游质量上报 Unix 数据报 socket 的路径。
+    ///
+    /// 默认 `/run/xtp-rs/report.sock`。放在 `/run` 而不是 `/tmp` 的原因：systemd
+    /// 单元开着 `PrivateTmp=yes`，服务的 `/tmp` 与宿主隔离，独立运行的上报进程
+    /// 根本看不到这个 socket；`/run` 不受 `PrivateTmp` 影响。
+    ///
+    /// 改这个值要满足三个条件，否则上报会静默失效或被本地进程干扰：
+    /// 1. 上报进程与 xtp-rs 必须看到**同一个**路径（systemd 的 `PrivateTmp`、
+    ///    容器挂载、ujail 都会让"同一个字符串"指向不同文件）；
+    /// 2. 父目录必须在 xtp-rs 启动前存在，且对运行用户可写。目录不会自动创建：
+    ///    systemd 侧靠 `RuntimeDirectory=`，OpenWrt 侧靠 init 脚本；
+    /// 3. 父目录不能被非信任用户改动。放在 `/tmp` 这类共享可写目录里，别的本地
+    ///    进程可以把 socket 解链接掉或抢先占位——监听进程还活着，但原路径已经
+    ///    发不进去。上报进程只需要目录的 `x` 权限和 socket 的 `w` 权限，
+    ///    不需要目录写权限，所以用专用目录不牺牲任何能力。
+    ///
+    /// 绑不上时只打 error 日志并放弃监听，不影响代理主流程，重启才会重试。
+    pub stats_socket_path: String,
 }
 
 pub fn default_listen() -> String {
@@ -858,6 +878,10 @@ pub fn default_route_cache_max() -> usize {
 
 pub fn default_stats_socket_mode() -> u32 {
     0o666
+}
+
+pub fn default_stats_socket_path() -> String {
+    "/run/xtp-rs/report.sock".to_string()
 }
 
 pub fn parse_listen_addr(listen: &str) -> Result<(IpAddr, u16)> {
@@ -1053,6 +1077,23 @@ impl Config {
                 "stats_socket_mode must be in 0o001..=0o777 (use TOML octal like 0o666/0o660/0o600), got {:#o} ({})",
                 self.stats_socket_mode,
                 self.stats_socket_mode
+            );
+        }
+
+        // Unix socket 路径必须是绝对路径：相对路径的解析基准是进程 cwd，
+        // 而 systemd / procd 与上报进程的 cwd 不同，会让两边指向不同的文件。
+        // sun_path 上限 108 字节（含结尾 NUL），超长时 bind 才报 EINVAL，
+        // 这里提前拒掉给出可读的错误。
+        if !self.stats_socket_path.starts_with('/') {
+            bail!(
+                "stats_socket_path must be an absolute path, got '{}'",
+                self.stats_socket_path
+            );
+        }
+        if self.stats_socket_path.len() > 107 {
+            bail!(
+                "stats_socket_path is too long for a Unix socket (max 107 bytes), got {} bytes",
+                self.stats_socket_path.len()
             );
         }
 
@@ -1473,6 +1514,7 @@ mod tests {
             route_cache_ttl_secs: 5,
             route_cache_max: 4096,
             stats_socket_mode: default_stats_socket_mode(),
+            stats_socket_path: default_stats_socket_path(),
         }
     }
 
@@ -2272,6 +2314,31 @@ alias = "香港-01"
                 "stats_socket_mode={bad} ({bad:#o}) 应被拒绝"
             );
         }
+    }
+
+    #[test]
+    fn stats_socket_path_defaults_to_run_dir_and_must_be_absolute() {
+        // 默认放 /run 而不是 /tmp：systemd 的 PrivateTmp=yes 会隔离 /tmp，
+        // 独立运行的上报进程看不到服务自己的 /tmp。
+        let cfg = minimal_config();
+        assert_eq!(cfg.stats_socket_path, "/run/xtp-rs/report.sock");
+        assert!(cfg.validate().is_ok());
+
+        // 其它绝对路径（包括 /tmp）语法上合法：能不能用取决于两侧是否看到
+        // 同一个文件、父目录是否可写，校验层只判断路径形状。
+        let mut other = minimal_config();
+        other.stats_socket_path = "/tmp/xtp-rs-report.sock".into();
+        assert!(other.validate().is_ok());
+
+        // 相对路径：cwd 不同会让两侧指向不同文件
+        let mut rel = minimal_config();
+        rel.stats_socket_path = "report.sock".into();
+        assert!(rel.validate().is_err());
+
+        // 超过 sun_path 上限（108 字节含结尾 NUL）时提前拒，而不是等到 bind EINVAL
+        let mut long = minimal_config();
+        long.stats_socket_path = format!("/tmp/{}", "a".repeat(120));
+        assert!(long.validate().is_err());
     }
 
     #[test]

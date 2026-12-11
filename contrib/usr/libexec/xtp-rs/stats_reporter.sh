@@ -27,7 +27,11 @@
 # 覆盖。
 DEBUG="${DEBUG:-0}"
 DEBUG_LOG="${DEBUG_LOG:-/tmp/shadowquic-stats-report.debug.log}"
-SOCKET="${SOCKET:-/tmp/xtp-rs-report.sock}"
+# 必须与 xtp-rs 的 stats_socket_path 一致（默认 /run/xtp-rs/report.sock）。
+# 不放 /tmp：systemd 部署下 xtp-rs 的 PrivateTmp=yes 会让它的 /tmp 与宿主隔离，
+# 本脚本看不到那个 socket。目录由 setup-xtp-rs.sh 创建，本脚本不自己 mkdir
+# —— 创建者应当是 socket 的宿主侧，本地没有该目录就说明 xtp-rs 侧没配好。
+SOCKET="${SOCKET:-/run/xtp-rs/report.sock}"
 REFRESH_INTERVAL="${REFRESH_INTERVAL:-30}"   # 取数 / 喂流量周期（秒）
 REFRESH_URL="${REFRESH_URL:-http://cp.cloudflare.com/generate_204}"   # 探测目标 URL
 

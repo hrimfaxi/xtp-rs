@@ -1,6 +1,6 @@
 use arc_swap::ArcSwap;
 use serde::Deserialize;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -26,45 +26,97 @@ pub struct ShadowQuicReport {
     pub link: Option<String>,
 }
 
-const STATS_SOCKET_PATH: &str = "/tmp/xtp-rs-report.sock";
+/// 路径本身是不是 Unix socket。
+///
+/// 注意入参必须来自 `symlink_metadata`（不跟随符号链接），否则一个指向 socket
+/// 的链接会被当成 socket 删掉。
+///
+/// 门控用 `cfg(unix)` 而不是 `cfg(target_os = "linux")`：非 Linux 分支返回 `false`
+/// 会让遗留的陈旧 socket 被当成普通文件，监听器直接放弃监听，且下次启动依旧如此。
+/// 本项目只在 Linux 上跑代理，但单测与本地调试会在别的 Unix 上跑。
+#[cfg(unix)]
+fn is_socket_file(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    meta.file_type().is_socket()
+}
+
+#[cfg(not(unix))]
+fn is_socket_file(_meta: &std::fs::Metadata) -> bool {
+    false
+}
 
 pub async fn run_upstream_stats_listener(
     state_swap: Arc<ArcSwap<AppState>>,
     cancel: CancellationToken,
 ) {
-    // 启动时清理可能存在的旧文件（仅进程启动时执行一次）
-    let _ = tokio::fs::remove_file(STATS_SOCKET_PATH).await;
+    let path = state_swap.load().config.stats_socket_path.clone();
 
-    let sock = match UnixDatagram::bind(STATS_SOCKET_PATH) {
+    // 启动时清理上次异常退出留下的旧 socket（不删会让 bind 报 EADDRINUSE）。
+    //
+    // 只删 socket 本体：路径可配置后，误配成普通文件会在每次启动时被无声删掉，
+    // 那是数据丢失。普通文件 / 符号链接 / 目录一律不动，只报错并放弃监听——
+    // 上报是可选功能，不该替用户删东西，也不该阻断代理主流程。
+    match std::fs::symlink_metadata(&path) {
+        // NotFound 也走下面的 bind：父目录缺失时 bind 会给出更准确的 ENOENT。
+        Ok(meta) => {
+            let ty = meta.file_type();
+            if is_socket_file(&meta) {
+                let _ = tokio::fs::remove_file(&path).await;
+            } else {
+                let kind = if ty.is_symlink() {
+                    "symlink"
+                } else if ty.is_dir() {
+                    "directory"
+                } else {
+                    "regular file"
+                };
+                error!(
+                    path = %path,
+                    file_type = kind,
+                    "stats socket path is occupied by a non-socket; refusing to remove it, stats listener disabled"
+                );
+                return;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            error!(
+                path = %path,
+                error = format!("{:#}", e),
+                "cannot stat stats socket path, stats listener disabled"
+            );
+            return;
+        }
+    }
+
+    let sock = match UnixDatagram::bind(&path) {
         Ok(s) => s,
         Err(e) => {
             error!(
-                path = %STATS_SOCKET_PATH,
+                path = %path,
                 error = format!("{:#}", e),
-                "stats listener bind failed"
+                "stats listener bind failed (mkdir the parent dir, or set stats_socket_path)",
             );
             return;
         }
     };
 
     let mode = state_swap.load().config.stats_socket_mode;
-    #[cfg(target_os = "linux")]
-    if let Err(e) =
-        std::fs::set_permissions(STATS_SOCKET_PATH, std::fs::Permissions::from_mode(mode))
-    {
+    #[cfg(unix)]
+    if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)) {
         error!(
-            path = %STATS_SOCKET_PATH,
+            path = %path,
             mode = format!("{mode:#o}"),
             error = format!("{:#}", e),
             "stats listener chmod failed"
         );
         // chmod 失败但 socket 已创建，清理掉避免残留
-        let _ = tokio::fs::remove_file(STATS_SOCKET_PATH).await;
+        let _ = tokio::fs::remove_file(&path).await;
         return;
     }
 
     info!(
-        path = %STATS_SOCKET_PATH,
+        path = %path,
         mode = format!("{mode:#o}"),
         "upstream stats listener bound"
     );
@@ -119,7 +171,7 @@ pub async fn run_upstream_stats_listener(
                    }
                    Err(e) => {
                         error!(
-                            path = %STATS_SOCKET_PATH, error = format!("{:#}", e), "stats recv error"
+                            path = %path, error = format!("{:#}", e), "stats recv error"
                         );
                         tokio::select! {
                             biased;
@@ -135,7 +187,7 @@ pub async fn run_upstream_stats_listener(
         }
     }
 
-    let _ = tokio::fs::remove_file(STATS_SOCKET_PATH).await;
+    let _ = tokio::fs::remove_file(&path).await;
     info!("upstream stats listener exited, socket removed");
 }
 
@@ -271,5 +323,93 @@ pub async fn run_health_check_task(state: Arc<AppState>, cancel: CancellationTok
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppState;
+
+    /// 监听器按 stats_socket_path 绑定，退出时清理 socket 文件。
+    ///
+    /// 只覆盖"目录已存在、当前用户可写"这一路径。默认部署能否真的收到上报
+    /// 还取决于目录属主（OpenWrt 上 xtp-rs 以 nobody 运行），单测没有权限
+    /// 模拟换用户，需要在路由器上验证。
+    #[tokio::test]
+    async fn stats_listener_binds_at_configured_path_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("xtp-probe-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("report.sock");
+        let path_str = path.display().to_string();
+
+        let state = AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+stats_socket_path = "{path_str}"
+
+[[upstream]]
+id = "u1"
+addr = "127.0.0.1:1080"
+"#
+        ));
+        let state_swap = Arc::new(ArcSwap::from_pointee(state));
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(run_upstream_stats_listener(state_swap, cancel.clone()));
+
+        // 等绑定完成
+        for _ in 0..100 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(path.exists(), "socket should be bound at {}", path_str);
+
+        cancel.cancel();
+        // 断言任务确实在时限内自己结束：只等不查的话，监听任务 panic 也算"通过"。
+        let joined = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("listener should exit within 2s after cancel");
+        joined.expect("listener task must not panic");
+        assert!(!path.exists(), "socket should be removed on shutdown");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 路径上已有普通文件时不许删：路径可配置后，误配会在每次启动时
+    /// 无声删掉一个真实文件，那是数据丢失。
+    #[tokio::test]
+    async fn stats_listener_refuses_to_remove_regular_file() {
+        let dir = std::env::temp_dir().join(format!("xtp-probe-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("occupied");
+        std::fs::write(&path, b"important data").expect("write file");
+
+        let state = AppState::for_test(&format!(
+            r#"
+listen = "127.0.0.1:10810"
+stats_socket_path = "{}"
+
+[[upstream]]
+id = "u1"
+addr = "127.0.0.1:1080"
+"#,
+            path.display()
+        ));
+        let state_swap = Arc::new(ArcSwap::from_pointee(state));
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(run_upstream_stats_listener(state_swap, cancel.clone()));
+
+        // 监听器应立刻 return（放弃监听），文件必须原样保留。
+        // 断言返回本身，否则任务变成 panic 时文件没被动过、测试照样绿。
+        let joined = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("listener should give up immediately when the path is occupied");
+        joined.expect("listener task must not panic");
+        assert!(path.exists(), "regular file must not be removed");
+        assert_eq!(std::fs::read(&path).unwrap(), b"important data");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

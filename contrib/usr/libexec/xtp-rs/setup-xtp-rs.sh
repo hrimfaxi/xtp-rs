@@ -738,3 +738,25 @@ if ! printf '%s\n' "$RULES_NFT" | load_nft_table "$XTP_TABLE_NAME"; then
     exit 1
   fi
 fi
+
+# -------------------------------------------------------------------------
+# 4. 上游质量上报 socket 的宿主目录
+# -------------------------------------------------------------------------
+# xtp-rs 默认把上报 socket 绑在 /run/xtp-rs/report.sock（见 config 的
+# stats_socket_path），stats_reporter.sh 也往这里写。放在 /run 而不是 /tmp：
+# systemd 部署下 xtp-rs 的 PrivateTmp=yes 会隔离 /tmp，独立运行的上报进程
+# 根本看不到那个 socket；/run 不受 PrivateTmp 影响。
+#
+# 这里只负责把目录建出来，覆盖手工执行 setup 后直接 sudo xtp-rs 的场景。
+# 不在这里改属主：本脚本不知道 xtp-rs 将以哪个用户运行——手工运行是 root，
+# 而 ujail 下是 nobody。把目录 chown 给 nobody 会让非 jail 部署的 root 监听器
+# 工作在一个低权限进程可改动的目录里。属主由真正知道运行用户的一方决定：
+#   - OpenWrt init 脚本：在 ujail 分支里 chown nobody 后声明挂载；
+#   - systemd：RuntimeDirectory=xtp-rs 自动交给 DynamicUser 的动态 uid。
+#
+# 创建失败只告警不阻断 —— 上报是可选功能，不该让透明代理起不来。
+if mkdir -p /run/xtp-rs 2>/dev/null; then
+  chmod 0755 /run/xtp-rs 2>/dev/null || true
+else
+  echo "xtp-rs: warning: cannot create /run/xtp-rs, upstream stats socket unavailable" >&2
+fi
