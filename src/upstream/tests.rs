@@ -1,6 +1,7 @@
 use super::score::*;
 use super::select::*;
 use super::*;
+use crate::upstream::probe::apply_health_recovery;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -2317,4 +2318,61 @@ fn rescore_round_keeps_old_scores_and_caps_unmeasured() {
     assert_eq!(never.unmeasured_cap.load(Ordering::Relaxed), 200);
     assert!(!never.tcp_score_initialized());
     assert_eq!(never.tcp_score_raw(), DEFAULT_SCORE);
+}
+
+/// 健康检查恢复只清判死标记，不得改写分数。
+///
+/// 回归锁：曾有一版在恢复时把 tcp_score 直接写成 300（DEFAULT_SCORE 的 4 倍）
+/// 并置 initialized，绕过 unmeasured_cap 限幅；在拿到第一次真实吞吐采样前，
+/// 这条链路会一直占着不该有的权重。探测成功只证明端口能握手，不是吞吐证据。
+#[test]
+fn health_recovery_does_not_rewrite_scores() {
+    let up = make_upstream("u1");
+
+    // 先给它一个真实采到的分数，再判死（判死会把分数重置为中性起点）
+    set_tcp_score(&up, 600);
+    up.penalize_by_health();
+    assert!(up.is_penalized(), "应被判死");
+    assert_eq!(up.tcp_score_raw(), DEFAULT_SCORE, "判死应重置为中性起点");
+
+    // 攒够失败次数后探测成功：走真实的恢复函数
+    up.health_failures.fetch_add(3, Ordering::Relaxed);
+    apply_health_recovery(&up, 2);
+
+    assert!(!up.is_penalized(), "恢复应清判死标记");
+    assert_eq!(
+        up.health_failures.load(Ordering::Relaxed),
+        0,
+        "恢复应清零失败计数"
+    );
+    assert_eq!(
+        up.tcp_score_raw(),
+        DEFAULT_SCORE,
+        "恢复不得把分数抬到某个固定高位"
+    );
+    assert_eq!(
+        up.quic_uplink_score_raw(),
+        DEFAULT_SCORE,
+        "恢复不得改写 QUIC 分数"
+    );
+}
+
+/// 恢复不得把链路标记成"有吞吐样本"。
+///
+/// 这是同一个缺陷的另一半：只要单独特把 `tcp_score_initialized` 置真，没有
+/// 吞吐证据的链路就会绕过 rescore_round 的 unmeasured_cap 限幅，即使分数本身
+/// 没被抬高。上面那条测试从已采样态出发，看不出这一点。
+#[test]
+fn health_recovery_does_not_mark_link_as_measured() {
+    let up = make_upstream("u1");
+    // 新链路初始就是未采样态，不调用 set_tcp_score
+    assert!(!up.tcp_score_initialized(), "新链路应为未采样");
+
+    up.health_failures.fetch_add(3, Ordering::Relaxed);
+    apply_health_recovery(&up, 2);
+
+    assert!(
+        !up.tcp_score_initialized(),
+        "恢复不得把一次成功握手当成吞吐样本"
+    );
 }

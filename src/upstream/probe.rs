@@ -228,6 +228,31 @@ async fn check_upstream_health(
     n >= 8 && buf[..n].windows(8).any(|w| w == b"HTTP/1.1")
 }
 
+/// 一次健康探测成功后的处理。
+///
+/// 只清判死标记与失败计数，**不改写分数**：探测成功只证明"端口能握手"，不是
+/// 吞吐证据。曾有一版在这里把 tcp_score 直接写成 300（DEFAULT_SCORE 的 4 倍）
+/// 并置 initialized，绕过 unmeasured_cap 限幅——这条链路在拿到第一次真实采样
+/// 之前会一直占着不该有的权重。判死期间 penalize_by_health 写下的
+/// DEFAULT_SCORE 已是中性起点，后续交给采样或探索逻辑重新定分。
+pub(crate) fn apply_health_recovery(up: &Upstream, fail_threshold: u32) {
+    let failures = up.health_failures.swap(0, Ordering::Relaxed);
+    // 只解除健康检查自己设置的冷却：业务建连失败设置的冷却由它自己的 TTL 过期。
+    // 端口能握手不代表那条链路已经可用，别替它解除。
+    up.clear_health_penalty();
+    if failures >= fail_threshold {
+        info!(
+            id = %up.id,
+            failures = failures,
+            "upstream health recovered, dead flag cleared"
+        );
+    } else if failures > 0 {
+        debug!(id = %up.id, failures = failures, "upstream health check ok (recovered)");
+    } else {
+        debug!(id = %up.id, "upstream health check ok");
+    }
+}
+
 pub async fn run_health_check_task(state: Arc<AppState>, cancel: CancellationToken) {
     let interval_secs = state.config.health_check_interval_secs;
     info!(interval_secs = interval_secs, "health check task started");
@@ -274,24 +299,7 @@ pub async fn run_health_check_task(state: Arc<AppState>, cancel: CancellationTok
             };
 
             if alive {
-                let failures = up.health_failures.swap(0, Ordering::Relaxed);
-                // 只解除健康检查自己设置的冷却：业务建连失败设置的冷却由它自己的
-                // TTL 过期。端口能握手不代表那条链路已经可用，别替它解除。
-                up.clear_health_penalty();
-                if failures > 0 {
-                    debug!(
-                        id = %up.id,
-                        failures = failures,
-                        "upstream health check ok (recovered)"
-                    );
-                } else {
-                    debug!(id = %up.id, "upstream health check ok");
-                }
-                if failures >= fail_threshold {
-                    up.tcp_score.store(300, Ordering::Relaxed);
-                    up.tcp_score_initialized.store(true, Ordering::Relaxed);
-                    info!(id = %up.id, "upstream health recovered, score reset to 300");
-                }
+                apply_health_recovery(up.as_ref(), fail_threshold);
             } else {
                 let f = up.health_failures.fetch_add(1, Ordering::Relaxed) + 1;
                 if f >= fail_threshold {
