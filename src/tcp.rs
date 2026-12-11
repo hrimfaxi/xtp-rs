@@ -7,7 +7,6 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-#[allow(unused_imports)]
 use tracing::{debug, error, info, trace, warn};
 
 use crate::sniff::{SniffConfig, sniff_domain};

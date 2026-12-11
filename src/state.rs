@@ -1080,7 +1080,6 @@ impl AppState {
             #[cfg(test)]
             cache_clock: None,
             #[cfg(feature = "geosite")]
-            #[cfg(feature = "geosite")]
             compiled_geosite,
         })
     }
