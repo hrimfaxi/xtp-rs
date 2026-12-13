@@ -56,11 +56,22 @@
 - **运行环境**：Linux 内核（需启用 `TPROXY`、`IP_TRANSPARENT`、`NF_SOCKET` 等选项）
 - **构建环境**：Rust 1.87+（edition 2024）
 
-### 方式一：下载预编译二进制
+### 方式一：一键安装（systemd 主机）
+
+一条命令装完二进制、配置、MMDB、透明代理脚本与 systemd 单元，装完即生效（默认上游
+`127.0.0.1:10808`，用 `--upstream` 改）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hrimfaxi/xtp-rs/master/scripts/linux_install.sh | sudo sh
+```
+
+细节、可调项与失败路径的处理方式见 [通用 Linux 部署](./docs/部署.md#二一键安装systemd-主机)。
+
+### 方式二：下载预编译二进制
 
 [GitHub Releases](https://github.com/hrimfaxi/xtp-rs/releases) 提供 x86_64 / i686 / aarch64 / armv7 / mips(el) / mips64 等多平台预编译二进制（glibc 与 musl 两种版本，musl 静态版本适合 OpenWrt 等嵌入式环境）。
 
-### 方式二：cargo install
+### 方式三：cargo install
 
 已发布到 crates.io，可直接安装：
 
@@ -70,7 +81,7 @@ cargo install xtp-rs
 
 默认启用全部 sniff 功能与 geosite 支持；需要裁剪体积时用 `--no-default-features --features "..."`。注意从源码编译要求目标机器有 Rust 1.87+ 工具链，OpenWrt 等嵌入式环境请改用交叉编译或预编译二进制。
 
-### 方式三：从源码构建
+### 方式四：从源码构建
 
 ```bash
 git clone https://github.com/hrimfaxi/xtp-rs.git
@@ -83,7 +94,7 @@ cargo build --release
 cargo build --release --no-default-features --features "sniff-tls,sniff-http,geosite"
 ```
 
-### 方式四：OpenWrt
+### 方式五：OpenWrt
 
 软件包仓库：[openwrt-xtp-rs](https://github.com/hrimfaxi/openwrt-xtp-rs)；交叉编译与安装细节见 [OpenWrt 部署](./docs/OpenWrt.md)。
 
