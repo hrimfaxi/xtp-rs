@@ -489,6 +489,28 @@ for _mod in nft_tproxy nft_socket; do
   fi
 done
 
+# divert 规则要用 nft 的 `socket wildcard` 键，需要 kernel >= 5.10（NFT_SOCKET_WILDCARD
+# 自 v5.10 才有，v4.19 / 5.4 / 5.9 的 nft_socket 只有 transparent 与 mark）且 nft 用户态
+# 同步支持。用 nft -c 实测而不是比版本号：-c 只校验不提交，不留探测表。不支持就整条
+# 省略 —— 它只是短路径优化，省略后已建立连接的首包重新命中下方 TPROXY 规则。
+#
+# 两点别改：探测文本必须多行（单行以 `}` 紧跟规则结尾是语法错误，会让探测恒失败、
+# divert 被静默省略）；不要降级成去掉 wildcard 0 的写法（那会连绑 0.0.0.0/:: 的
+# transparent socket 一起匹配，机器上别的 tproxy 会被抢走流量）。
+SOCKET_DIVERT_RULE=""
+_probe_nft='table inet xtp_rs_probe {
+  chain c {
+    type filter hook prerouting priority mangle;
+    meta l4proto tcp socket transparent 1 socket wildcard 0 accept
+  }
+}'
+if _probe_err=$(printf '%s\n' "$_probe_nft" | nft -c -f - 2>&1); then
+  SOCKET_DIVERT_RULE="meta l4proto tcp socket transparent 1 socket wildcard 0 meta mark set ${XTP_FWMARK} accept"
+else
+  echo "xtp-rs: warning: nft 'socket wildcard' unsupported (kernel >= 5.10 required), divert rule omitted" >&2
+  echo "xtp-rs:   probe said: $(printf '%s' "$_probe_err" | head -n 1)" >&2
+fi
+
 # 规则文本先落到变量：reject 在 5.9 之前的内核上不被 prerouting hook 支持，
 # 加载失败时要能降级为 drop 重试一次（见文件末尾）。
 RULES_NFT="$(cat <<NFTABLES
@@ -550,6 +572,8 @@ RULES_NFT="$(cat <<NFTABLES
 # 若匹配，说明该连接已在代理中，直接标记并放行，跳过后面复杂的规则
 # 匹配，降低 CPU 开销。OpenWrt 需安装 kmod-nf-socket / kmod-nft-socket。
 # socket wildcard 0 避免误匹配绑定 0.0.0.0/:: 的通配监听 socket。
+#
+# 这条规则是否出现由 setup 脚本探测决定（kernel >= 5.10 且 nft 用户态支持 wildcard 才写）。
 #
 # -------------------------------------------------------------------------
 # 【保留地址（reserved_ip / reserved_ip6）】
@@ -637,7 +661,7 @@ ${CHNROUTE6_INCLUDE}
 
     # 已被 transparent socket 接管的 TCP 连接：恢复策略路由 mark，不重复 TPROXY
     # openwrt: 需要 kmod-nf-socket 和 kmod-nft-socket 包支持
-    meta l4proto tcp socket transparent 1 socket wildcard 0 meta mark set ${XTP_FWMARK} accept
+    ${SOCKET_DIVERT_RULE}
 
     # 源 IP 直连：命中 uci xtp-rs.main.bypass_saddr 列表的流量提前 return（默认无规则）
 ${BYPASS_SADDR_RULES}
