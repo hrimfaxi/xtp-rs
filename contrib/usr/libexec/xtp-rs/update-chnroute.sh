@@ -129,8 +129,9 @@ update_china_ip6s() {
 
   echo "[*] [IPv6] Validating start-end pairs ..."
   # 上游每行两列：「起始地址 结束地址」（含两端）。逐行校验两侧均为合法
-  # IPv6 字面量、且 start <= end 后，原样输出为 nft 区间元素（start-end），
-  # 不做区间->CIDR 换算；重叠/相邻区间交给 set 的 auto-merge 处理。
+  # IPv6 字面量、且 start <= end 后输出为 nft 元素：两端不同写 start-end，
+  # 两端相同写裸地址（旧版 nft 拒绝 A-A 这种零长度区间）。不做区间->CIDR
+  # 换算；重叠/相邻区间交给 set 的 auto-merge 处理。
   # 方向必须校验：写反的区间能通过格式检查，但 nft include 是全有全无的，
   # 加载时会报 invalid interval 并炸掉整张 inet xtp-rs 表。
   # 下方 awk 程序内「AWK_PARITY_ 的起止注释标记」之间的内容会被
@@ -223,11 +224,13 @@ update_china_ip6s() {
         bad++
         next
       }
-      if (ip6_key(f[1]) > ip6_key(f[2])) {
+      k1 = ip6_key(f[1])
+      k2 = ip6_key(f[2])
+      if (k1 > k2) {
         bad++
         next
       }
-      printf "      %s-%s,\n", f[1], f[2]
+      printf "      %s%s,\n", f[1], (k1 == k2 ? "" : "-" f[2])
       cnt++
     }
     END {
