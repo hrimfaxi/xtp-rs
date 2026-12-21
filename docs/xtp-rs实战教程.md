@@ -180,6 +180,8 @@ geosite 和 GeoIP 是「别人的判断」，force 规则是「你的判断」�
 force_direct_domains = [
   ".dl.playstation.net",
   ".steamserver.net",
+  "api.steampowered.com",
+  "cm.steampowered.com",
 ]
 
 # 某个解析到 CN IP 但必须先代理的站点
@@ -806,7 +808,12 @@ proxy_geosite_tags  = ["gfw", "geolocation-!cn", "twitter", "google", "google-pl
 direct_geosite_tags = ["geolocation-cn", "private"]
 
 # 游戏下载强制直连（第 3.4 节）
-force_direct_domains = [".dl.playstation.net", ".steamserver.net"]
+force_direct_domains = [
+  ".dl.playstation.net",
+  ".steamserver.net",
+  "api.steampowered.com",
+  "cm.steampowered.com",
+]
 
 # ═══════════ 嗅探（第 4 章）═══════════
 sniff_tls_sni  = true

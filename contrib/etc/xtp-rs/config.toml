@@ -244,7 +244,12 @@ direct_countries = ["CN"]
 #   ".example.com" → 后缀匹配（匹配 example.com 及所有子域名）
 #   "example.com"  → 精确匹配
 # 典型用途：排除特定域名使其不走代理
-# force_direct_domains = []
+force_direct_domains = [
+  ".dl.playstation.net",
+  ".steamserver.net",
+  "api.steampowered.com",
+  "cm.steampowered.com",
+]
 
 # 强制走 SOCKS5 的域名（最高优先级域名规则）
 # 格式同 force_direct_domains
