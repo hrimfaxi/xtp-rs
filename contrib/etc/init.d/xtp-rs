@@ -9,6 +9,28 @@ XTP_BIN="/usr/bin/xtp-rs"
 XTP_DIR="/usr/libexec/xtp-rs"
 XTP_SETUP="$XTP_DIR/setup-xtp-rs.sh"
 XTP_UNSETUP="$XTP_DIR/unsetup-xtp-rs.sh"
+# 网络事件钩子：netifd 每次以新进程启动（`service network restart`）都会清空
+# 全部 ip rule，只补回 0/local、32766/main、32767/default 三条，我们的 fwmark
+# 规则随之消失，而 nft 还在打标 —— 包直连出网，代理静默失效。钩子在 ifup 时
+# 把规则补回来。生成的文件只做分派，逻辑在 libexec 的 restore-rules.sh。
+XTP_HOTPLUG_HOOK="/etc/hotplug.d/iface/99-xtp-rs"
+
+install_hotplug_hook() {
+  [ -d /etc/hotplug.d/iface ] || return 0
+  if ! cat >"$XTP_HOTPLUG_HOOK" <<'HOTPLUG'
+#!/bin/sh
+# 由 /etc/init.d/xtp-rs 生成，勿手改。
+# netifd 每次以新进程启动都会清空全部 ip rule（`service network restart`），
+# 只留 0/local、32766/main、32767/default。接口 ifup 时把 xtp-rs 那条补回来。
+# 只处理 ifup：ifupdate 在 pppoe 续租时会反复触发，没必要跟着反复查。
+[ "$ACTION" = ifup ] && /usr/libexec/xtp-rs/restore-rules.sh
+HOTPLUG
+  then
+    logger -t "xtp-rs" "WARNING: cannot install $XTP_HOTPLUG_HOOK, ip rule lost after network restart"
+    return 0
+  fi
+  chmod 0755 "$XTP_HOTPLUG_HOOK" 2>/dev/null || true
+}
 
 start_service() {
   # 0. 先检查配置文件，避免带错配置 respawn
@@ -86,6 +108,9 @@ start_service() {
     logger -t "xtp-rs" "ERROR: $XTP_SETUP not found or not executable"
     return 1
   fi
+
+  # 4. 装网络事件钩子（规则被 netifd 清空后靠它补回来，见文件开头）
+  install_hotplug_hook
 }
 
 stop_service() {
@@ -98,6 +123,9 @@ stop_service() {
 
   # 2. 停止主进程
   procd_kill xtp-rs
+
+  # 3. 卸掉网络事件钩子：规则与 nft 表都已删，留着只会在网络事件里空跑
+  rm -f "$XTP_HOTPLUG_HOOK"
 }
 
 reload_service() {

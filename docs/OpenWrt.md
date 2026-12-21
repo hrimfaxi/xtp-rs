@@ -209,10 +209,16 @@ XTP_TCP_PORTS="80 443" XTP_BYPASS_CHNROUTE=1 /usr/libexec/xtp-rs/setup-xtp-rs.sh
 1. 先用 `xtp-rs --check -c /etc/xtp-rs/config.toml` 校验配置，失败则中止，避免带错配置反复 respawn；
 2. `procd` 拉起主进程，配置 `respawn 3600 5 0`（1 小时内最多重启 5 次）与 `nofile=1048576`；
 3. 若存在 `/sbin/ujail` 与 `/etc/capabilities/xtp-rs.json`，以 `nobody` 用户 + 只读 jail + capabilities 运行；
-4. 最后调用 `setup-xtp-rs.sh` 写入透明代理规则。
+4. 最后调用 `setup-xtp-rs.sh` 写入透明代理规则；
+5. 生成 `/etc/hotplug.d/iface/99-xtp-rs`（`stop` 时删除），接口 `ifup` 时调 `restore-rules.sh` 补回策略路由。
 
 > [!NOTE]
 > `SIGHUP` 热重载只重载 `/etc/xtp-rs/config.toml`，**不会**重跑 nftables 规则；改 UCI 选项需 `restart`。
+
+> [!WARNING]
+> **`service network restart` 会清掉策略路由规则**，这是 netifd 的行为：它以新进程启动时在 `config_init_rules()` → `iprule_update_start()` 里调 `system_flush_iprules()`，dump 出 v4/v6 全部 `ip rule` 逐条 `RTM_DELRULE`（`check_rule()` 恒返回 true，不看 proto/pref，`protocol kernel` 没有豁免），只补回 `0/local`、`32766/main`、`32767/default` 三条。表 100 的 local 路由不受影响（netifd 按设备 ifindex 清路由，`lo` 不会被拆）——症状是 nft 还在打标、包却落到 main 表直连出网，**代理静默失效而网络完全正常**。
+>
+> 第 5 步的 hotplug 钩子负责自动补回，日志里会留一条 `policy routing rule restored after network event`；手工恢复用 `/etc/init.d/xtp-rs restart`。`service network reload`（走 `ubus call network reload`，同一个 netifd 进程）不会丢规则，`iprules_flushed` 是进程内静态标志。
 
 ---
 

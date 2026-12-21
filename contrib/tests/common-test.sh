@@ -36,15 +36,32 @@ check_eq() {
 }
 
 IP_CALLS="$TMPDIR_TEST/ip.calls"
+NFT_CALLS="$TMPDIR_TEST/nft.calls"
+LOG_CALLS="$TMPDIR_TEST/log.calls"
 
 reset_stub() {
     : > "$IP_CALLS"
+    : > "$NFT_CALLS"
+    : > "$LOG_CALLS"
     RULE_SHOW=""
     RULE6_SHOW=""
     ROUTE_SHOW=""
     ADD_RC=0        # 带 protocol kernel 的那次 `rule add`
     ADD_PLAIN_RC=0  # 老 iproute2 回退（不带 protocol kernel）
     DEL_RC=0
+    NFT_RC=0        # `nft list table inet xtp-rs`：1 = 表不存在
+    SHOW6_RC=0      # `ip -6 rule show`：非零模拟无 IPv6 栈的内核
+}
+
+# has_nft_table 走的是 nft_cmd（common.sh 里定义为 command nft），这里替掉。
+nft_cmd() {
+    printf '%s\n' "$*" >> "$NFT_CALLS"
+    return "$NFT_RC"
+}
+
+# logger 既用于断言"补过规则要留痕"，也避免单测真往本机 syslog 写。
+logger() {
+    printf '%s\n' "$*" >> "$LOG_CALLS"
 }
 
 ip_cmd() {
@@ -58,7 +75,12 @@ ip_cmd() {
             shift
             case "$1" in
                 show)
-                    if [ "$_fam" = "-6" ]; then _snap="$RULE6_SHOW"; else _snap="$RULE_SHOW"; fi
+                    if [ "$_fam" = "-6" ]; then
+                        [ "$SHOW6_RC" -ne 0 ] && return "$SHOW6_RC"
+                        _snap="$RULE6_SHOW"
+                    else
+                        _snap="$RULE_SHOW"
+                    fi
                     [ -n "$_snap" ] && printf '%s\n' "$_snap"
                     ;;
                 add)
@@ -232,6 +254,59 @@ run del_ip6_route 100
 check_eq 'del_ip6_route 透传 -6' \
     '-6 route show table 100
 -6 route del local default dev lo table 100' "$(calls)"
+
+# ---------- restore_policy_routing（OpenWrt hotplug 补规则） ----------
+# nft 表不在（服务已停 / unsetup 跑过）时一条 ip 命令都不该发：否则
+# `service xtp-rs stop` 之后任何一次 ifup 都会凭空造出指向空表的规则。
+reset_stub
+NFT_RC=1
+run restore_policy_routing
+check_eq 'restore nft 表不在时不碰策略路由' '' "$(calls)"
+check_eq 'restore nft 表不在时先查表' 'list table inet xtp-rs' "$(cat "$NFT_CALLS")"
+check_eq 'restore nft 表不在时不写日志' '' "$(cat "$LOG_CALLS")"
+
+# 表在、规则被 netifd 清掉：先 route 后 rule 补回来（顺序同 setup，中间状态
+# 不会出现"规则存在而表里没路由"的丢包窗口）。
+reset_stub
+run restore_policy_routing
+check_eq 'restore 补 route 再补 rule（v4/v6 各一遍）' \
+    'rule show
+route show table 100
+route add local default dev lo table 100
+rule show
+rule add fwmark 1 table 100 protocol kernel
+-6 rule show
+-6 rule show
+-6 route show table 100
+-6 route add local default dev lo table 100
+-6 rule show
+-6 rule add fwmark 1 table 100 protocol kernel' "$(calls)"
+check_eq 'restore 补过规则时留一条日志' \
+    '-t xtp-rs policy routing rule restored after network event' "$(cat "$LOG_CALLS")"
+
+# 规则仍在（普通 ifup / pppoe 重拨）时只查不添，也不写日志——否则每次 ifup
+# 都会往 syslog 里灌一条"刚失效过"的误导信息。
+reset_stub
+RULE_SHOW="$SNAP_ONE"
+RULE6_SHOW="$SNAP_ONE"
+ROUTE_SHOW='local default dev lo'
+run restore_policy_routing
+check_eq 'restore 规则已在时不添加' '0' \
+    "$(command grep -c ' add ' "$IP_CALLS" || true)"
+check_eq 'restore 规则已在时不写日志' '' "$(cat "$LOG_CALLS")"
+
+# 无 IPv6 栈的内核上 `ip -6 rule show` 就失败，IPv6 侧连探测都不该继续。
+reset_stub
+SHOW6_RC=1
+run restore_policy_routing
+check_eq 'restore 无 IPv6 栈时跳过 v6' \
+    'rule show
+route show table 100
+route add local default dev lo table 100
+rule show
+rule add fwmark 1 table 100 protocol kernel
+-6 rule show' "$(calls)"
+check_eq 'restore 无 IPv6 栈时不产生 v6 告警' '' "$out"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

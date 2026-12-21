@@ -327,6 +327,45 @@ del_ip6_rule()  { _del_ip_rule -6 IPv6 "$1" "$2"; }
 add_ip6_route() { _add_ip_route -6 "$1"; }
 del_ip6_route() { _del_ip_route -6 "$1"; }
 
+# -------------------------------------------------------------------------
+# 网络事件后补回策略路由（OpenWrt hotplug 钩子调用，见 restore-rules.sh）
+# -------------------------------------------------------------------------
+# 为什么会被删：netifd 每次以新进程启动（`service network restart` = stop +
+# start，新起一个 /sbin/netifd）都会在 config_init_rules() → iprule_update_start()
+# 里调 system_flush_iprules()，dump 出 v4/v6 的 ip rule 逐条 RTM_DELRULE，再补回
+# 0/local、32766/main、32767/default 三条。过滤函数 check_rule() 恒返回 true，
+# 不看 proto 也不看 pref，所以 _add_ip_rule 打的 protocol kernel 在这里没有豁免
+# （那是 systemd-networkd 的名单）。
+#
+# 表 XTP_TABLE_ID 里的 local 路由不受影响——netifd 清路由按设备 ifindex 走，lo
+# 不会被拆——于是 nft 还在打标，包却回落到 main 表直连出网：代理静默失效而网络
+# 看起来完全正常。补回时仍然先 route 后 rule，理由同 setup。
+#
+# 只在 nft 表还在时才补：unsetup 会删掉该表，拿它当哨兵，否则 `service xtp-rs
+# stop` 之后任何一次 ifup 都会把规则加回一个已删的表，留下悬空规则。
+restore_policy_routing() {
+  local restored=0
+
+  has_nft_table "$XTP_TABLE_NAME" || return 0
+
+  _has_ip_rule "" "$XTP_FWMARK" "$XTP_TABLE_ID" || restored=1
+  add_ip_route "$XTP_TABLE_ID"
+  add_ip_rule "$XTP_FWMARK" "$XTP_TABLE_ID"
+
+  # 无 IPv6 栈的内核（CONFIG_IPV6=n、ipv6.disable=1）上 `ip -6` 一律失败，跳过
+  # 而不是每次 ifup 都刷告警。
+  if _ip_rule -6 show >/dev/null 2>&1; then
+    _has_ip_rule -6 "$XTP_FWMARK" "$XTP_TABLE_ID" || restored=1
+    add_ip6_route "$XTP_TABLE_ID" || true
+    add_ip6_rule "$XTP_FWMARK" "$XTP_TABLE_ID" || true
+  fi
+
+  # 只在真的补了东西时留痕：这条日志是"代理刚才静默失效过"的唯一现场。
+  if [ "$restored" = 1 ] && command -v logger >/dev/null 2>&1; then
+    logger -t xtp-rs "policy routing rule restored after network event"
+  fi
+}
+
 # 加载 nft 规则（备份旧表 → 删旧表 → 从 stdin 读取新规则；失败则回滚旧表）
 # 用法: load_nft_table "$XTP_TABLE_NAME" <<'EOF' ... EOF
 #
