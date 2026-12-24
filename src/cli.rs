@@ -558,7 +558,7 @@ pub struct Config {
     /// 主动健康检查间隔，单位秒。
     ///
     /// - `0`（默认）：禁用主动探活，完全依赖 TCP_INFO 聚合和 shadowquic 探针
-    /// - `>0`：定期通过 SOCKS5 对 `health_check_url` 发起 HTTP HEAD 探测
+    /// - `>0`：定期通过 SOCKS5 对 `health_check_host` 发起 HTTP HEAD 探测
     pub health_check_interval_secs: u64,
 
     #[serde(default = "default_health_check_timeout_secs")]
@@ -569,11 +569,12 @@ pub struct Config {
     /// 连续失败多少次后才判定 upstream 死亡并 penalize。
     pub health_check_fail_threshold: u32,
 
-    #[serde(default = "default_health_check_url")]
-    /// 健康检查的目标 URL，用于 HTTP HEAD 探测。
+    #[serde(default = "default_health_check_host", alias = "health_check_url")]
+    /// 健康检查的目标主机名（裸主机名，不含 scheme/path/port）。
     ///
-    /// 默认使用 Cloudflare 的探测端点。
-    pub health_check_url: String,
+    /// 探测时作为 SOCKS5 Domain 与 HTTP `Host` 头，端口固定 80、路径固定 `/`。
+    /// 旧名 `health_check_url` 仍可通过 alias 读入。
+    pub health_check_host: String,
 
     /// QUIC 探针在最终选路分数中的权重百分比（0-100）。
     /// 越高越依赖 RTT/丢包率/MTU 探针，越低越依赖实际 TCP 吞吐。
@@ -855,7 +856,7 @@ pub fn default_pick_stats_window_secs() -> u32 {
     0
 }
 
-pub fn default_health_check_url() -> String {
+pub fn default_health_check_host() -> String {
     "cp.cloudflare.com".to_string()
 }
 
@@ -1085,6 +1086,33 @@ impl Config {
 
         if self.health_check_interval_secs > 0 && self.health_check_fail_threshold == 0 {
             bail!("health_check_fail_threshold must be > 0 when health_check is enabled");
+        }
+
+        // 启用健康检查时，health_check_host 会被直接当作 SOCKS5 Domain 与 Host 头。
+        // 空串/带 scheme/带路径都会让每次探测必然失败，达到阈值后所有上游被标死亡。
+        if self.health_check_interval_secs > 0 {
+            let host = self.health_check_host.trim();
+            if host.is_empty() {
+                bail!("health_check_host must not be empty when health_check is enabled");
+            }
+            if host.contains("://") {
+                bail!(
+                    "health_check_host must be a bare hostname without scheme, got '{}'; use e.g. 'cp.cloudflare.com'",
+                    self.health_check_host
+                );
+            }
+            if host.contains(['/', '?', '#']) {
+                bail!(
+                    "health_check_host must be a bare hostname without path/query, got '{}'",
+                    self.health_check_host
+                );
+            }
+            if host.split_whitespace().count() != 1 {
+                bail!(
+                    "health_check_host must be a single hostname token, got '{}'",
+                    self.health_check_host
+                );
+            }
         }
 
         if self.pick_stats_window_secs > 604800 {
@@ -1344,6 +1372,8 @@ impl Config {
 const CONFIG_KEY_ALIASES: &[&str] = &[
     "udp_session_idle_timeout_secs",
     "upstream_score_debug_interval_secs",
+    // 旧名：serde alias 读入 health_check_host，这里避免误报 unknown
+    "health_check_url",
 ];
 
 /// 找出配置文件中会被 serde 静默忽略的未知键。
@@ -1521,7 +1551,7 @@ mod tests {
             health_check_interval_secs: 0,
             health_check_timeout_secs: 5,
             health_check_fail_threshold: 2,
-            health_check_url: "cp.cloudflare.com".into(),
+            health_check_host: "cp.cloudflare.com".into(),
             quic_weight: 40,
             quic_stale_secs: default_quic_stale_secs(),
             enable_relative_scoring: default_enable_relative_scoring(),
@@ -2400,6 +2430,59 @@ alias = "香港-01"
         let mut long = minimal_config();
         long.stats_socket_path = format!("/tmp/{}", "a".repeat(120));
         assert!(long.validate().is_err());
+    }
+
+    #[test]
+    fn health_check_host_required_when_enabled() {
+        // 禁用时（interval=0）host 可以随便填，不参与探测
+        let mut off = minimal_config();
+        off.health_check_interval_secs = 0;
+        off.health_check_host = String::new();
+        assert!(off.validate().is_ok());
+
+        // 启用时：合法裸主机名
+        let mut ok = minimal_config();
+        ok.health_check_interval_secs = 30;
+        ok.health_check_host = "cp.cloudflare.com".into();
+        assert!(ok.validate().is_ok());
+
+        // 启用时：空 / scheme / 路径 / 多余空白都必须被拒——
+        // 否则每次探测必然失败，阈值一到所有上游被标死亡。
+        let bad_hosts = [
+            "",
+            "   ",
+            "https://cp.cloudflare.com",
+            "http://example.com/health",
+            "example.com/health",
+            "example.com?x=1",
+            "example.com#frag",
+            "exa mple.com",
+        ];
+        for host in bad_hosts {
+            let mut cfg = minimal_config();
+            cfg.health_check_interval_secs = 30;
+            cfg.health_check_host = host.into();
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("health_check_host"),
+                "host={host:?} 应被拒，got: {err}"
+            );
+        }
+
+        // 旧键 health_check_url 仍可通过 alias 读入，且不被 unknown 检查误报
+        let raw = r#"
+health_check_url = "cp.cloudflare.com"
+[[upstream]]
+id = "u1"
+addr = "127.0.0.1:1080"
+"#;
+        let cfg: Config = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.health_check_host, "cp.cloudflare.com");
+        assert!(
+            unknown_config_keys(raw, &cfg).is_empty(),
+            "旧键不应误报 unknown"
+        );
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

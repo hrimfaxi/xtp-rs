@@ -195,11 +195,11 @@ async fn check_upstream_health(
     up: &Upstream,
     fwmark: u32,
     creds: Option<(&str, &str)>,
-    check_url: &str,
+    check_host: &str,
     timeout_secs: u64,
     tcp_nodelay: bool,
 ) -> bool {
-    let target = Socks5Target::Domain(check_url, 80);
+    let target = Socks5Target::Domain(check_host, 80);
 
     let Ok(Ok(mut stream)) = timeout(
         Duration::from_secs(timeout_secs),
@@ -212,7 +212,7 @@ async fn check_upstream_health(
 
     let req = format!(
         "HEAD / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        check_url
+        check_host
     );
 
     if stream.write_all(req.as_bytes()).await.is_err() {
@@ -270,10 +270,10 @@ pub async fn run_health_check_task(state: Arc<AppState>, cancel: CancellationTok
         }
 
         let c = &state.config;
-        let (timeout_secs, fail_threshold, check_url, fwmark, creds) = (
+        let (timeout_secs, fail_threshold, check_host, fwmark, creds) = (
             c.health_check_timeout_secs,
             c.health_check_fail_threshold,
-            c.health_check_url.clone(),
+            c.health_check_host.clone(),
             c.fwmark,
             state
                 .socks5_credentials()
@@ -292,7 +292,7 @@ pub async fn run_health_check_task(state: Arc<AppState>, cancel: CancellationTok
                     up,
                     fwmark,
                     creds.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
-                    &check_url,
+                    &check_host,
                     timeout_secs,
                     c.tcp_nodelay,
                 ) => r,

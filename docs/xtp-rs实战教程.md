@@ -503,7 +503,7 @@ relative_rescore_interval_secs = 2   # 重算间隔，默认 2 秒
 health_check_interval_secs = 30
 health_check_timeout_secs = 5
 health_check_fail_threshold = 2
-health_check_url = "cp.cloudflare.com"
+health_check_host = "cp.cloudflare.com"
 ```
 
 每条上游周期发起 HTTP HEAD 探测，连续失败 2 次标记为不可用、移出竞争池；恢复后重新参与上游选择。和被动评分（吞吐 + 探针）互补：被动机制发现「变慢」，主动检查发现「挂了」。

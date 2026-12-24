@@ -307,8 +307,8 @@ health_check_timeout_secs = 5
 # 连续失败多少次后判定 upstream 死亡并 penalize
 health_check_fail_threshold = 2
 
-# 健康检查 URL（HTTP HEAD 请求目标）
-health_check_url = "cp.cloudflare.com"
+# 健康检查目标主机名（裸主机名；SOCKS5 Domain + Host 头，端口固定 80）
+health_check_host = "cp.cloudflare.com"
 
 # QUIC 探针在最终选路分数中的权重百分比（0‑100）
 # 默认值：40（即 TCP 权重 60，QUIC 权重 40）
