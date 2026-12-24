@@ -93,6 +93,14 @@ async fn wait_for_more_peek_data_counted<S: PeekStream>(
 ) -> anyhow::Result<Option<Vec<u8>>> {
     let deadline = tokio::time::Instant::now() + wait;
 
+    // 无增长时的重试间隔：指数退避（1→2→4→…→16ms）。
+    // 不能用 readable() 事件驱动：MSG_PEEK 不消费字节，缓冲区非空时
+    // readiness 恒为置位，readable() 会立刻返回变成忙等。固定 5ms 则
+    // 让慢速对端在 100ms 窗口里被定时器唤醒 ~20 次；退避既减唤醒，
+    // 又让首包就绪快的连接（1–2ms 内增长）比原来 5ms 更早被发现。
+    let mut backoff = Duration::from_millis(1);
+    let backoff_cap = Duration::from_millis(16);
+
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {
@@ -120,8 +128,9 @@ async fn wait_for_more_peek_data_counted<S: PeekStream>(
             return Ok(None);
         }
 
-        let sleep_for = Duration::from_millis(5).min(deadline.saturating_duration_since(now));
+        let sleep_for = backoff.min(deadline.saturating_duration_since(now));
         tokio::time::sleep(sleep_for).await;
+        backoff = (backoff * 2).min(backoff_cap);
     }
 }
 
