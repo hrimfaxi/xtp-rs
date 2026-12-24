@@ -200,9 +200,13 @@ async fn check_upstream_health(
     tcp_nodelay: bool,
 ) -> bool {
     let target = Socks5Target::Domain(check_host, 80);
+    // 建连 + 写 + 读共用一个截止时间：每步各给 timeout_secs 会让最坏情况
+    // 拖到 N×timeout，且没有截止时半开连接会挂死探测任务。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let remain = || deadline.saturating_duration_since(tokio::time::Instant::now());
 
     let Ok(Ok(mut stream)) = timeout(
-        Duration::from_secs(timeout_secs),
+        remain(),
         socks5_connect(target, up.addr, fwmark, creds, tcp_nodelay),
     )
     .await
@@ -215,17 +219,21 @@ async fn check_upstream_health(
         check_host
     );
 
-    if stream.write_all(req.as_bytes()).await.is_err() {
+    if !matches!(
+        timeout(remain(), stream.write_all(req.as_bytes())).await,
+        Ok(Ok(()))
+    ) {
         return false;
     }
 
+    // 收到任何字节即算活：健康检查回答的是「路通不通」，不是「响应格式」。
+    // 网络故障的典型表现是卡死收不到东西——超时/EOF/读错判死；
+    // 半包（先到几个字节）恰恰说明链路是通的，不必拼齐 HTTP/1.1。
     let mut buf = [0u8; 1024];
-    let n = match timeout(Duration::from_secs(timeout_secs), stream.read(&mut buf)).await {
-        Ok(Ok(n)) => n,
-        _ => return false,
-    };
-
-    n >= 8 && buf[..n].windows(8).any(|w| w == b"HTTP/1.1")
+    matches!(
+        timeout(remain(), stream.read(&mut buf)).await,
+        Ok(Ok(n)) if n > 0
+    )
 }
 
 /// 一次健康探测成功后的处理。
@@ -338,6 +346,7 @@ pub async fn run_health_check_task(state: Arc<AppState>, cancel: CancellationTok
 mod tests {
     use super::*;
     use crate::state::AppState;
+    use std::net::SocketAddr;
 
     /// 监听器按 stats_socket_path 绑定，退出时清理 socket 文件。
     ///
@@ -419,5 +428,112 @@ addr = "127.0.0.1:1080"
         assert_eq!(std::fs::read(&path).unwrap(), b"important data");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 假 SOCKS5 公共前奏：no-auth 握手 + CONNECT 解析 + 回成功。
+    /// 返回 None 表示对端提前断开或 ATYP 不认识。
+    async fn fake_socks5_handshake_ok(sock: &mut tokio::net::TcpStream) -> Option<()> {
+        let mut head = [0u8; 2];
+        sock.read_exact(&mut head).await.ok()?;
+        let mut methods = vec![0u8; head[1] as usize];
+        sock.read_exact(&mut methods).await.ok()?;
+        sock.write_all(&[0x05, 0x00]).await.ok()?;
+
+        let mut req = [0u8; 4];
+        sock.read_exact(&mut req).await.ok()?;
+        match req[3] {
+            0x03 => {
+                let mut len = [0u8; 1];
+                sock.read_exact(&mut len).await.ok()?;
+                let mut rest = vec![0u8; len[0] as usize + 2];
+                sock.read_exact(&mut rest).await.ok()?;
+            }
+            0x01 => {
+                let mut rest = [0u8; 6];
+                sock.read_exact(&mut rest).await.ok()?;
+            }
+            0x04 => {
+                let mut rest = [0u8; 18];
+                sock.read_exact(&mut rest).await.ok()?;
+            }
+            _ => return None,
+        }
+        sock.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .ok()?;
+        Some(())
+    }
+
+    /// 假 SOCKS5：握手后把响应拆两段——首段先到即算活，不必等拼齐。
+    async fn spawn_split_http_fake_socks5() -> SocketAddr {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let _ = async {
+                        fake_socks5_handshake_ok(&mut sock).await?;
+
+                        let mut buf = [0u8; 512];
+                        let _ = sock.read(&mut buf).await;
+
+                        sock.write_all(b"HTTP/").await.ok()?;
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        sock.write_all(b"1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                            .await
+                            .ok()?;
+                        Some(())
+                    }
+                    .await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// 回归：响应只到半包（首段几个字节）时，健康检查不得把活上游判死。
+    /// 旧实现要求单次 read 拿到 ≥8 字节含 HTTP/1.1，首段只有 "HTTP/" 即误判。
+    #[tokio::test]
+    async fn health_check_tolerates_split_http_response() {
+        let addr = spawn_split_http_fake_socks5().await;
+        let up =
+            crate::upstream::Upstream::new("split-test", addr, vec!["default".to_string()], 1.0);
+
+        let alive = check_upstream_health(&up, 0, None, "example.com", 2, false).await;
+        assert!(alive, "收到任何响应字节即应判活");
+    }
+
+    /// 卡死不回字节时必须在截止时间内返回 false，不得挂死。
+    #[tokio::test]
+    async fn health_check_times_out_when_no_response() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                if fake_socks5_handshake_ok(&mut sock).await.is_none() {
+                    return;
+                }
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                // 读走请求后保持连接但一个字节都不回——典型「卡住」故障
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+
+        let up =
+            crate::upstream::Upstream::new("timeout-test", addr, vec!["default".to_string()], 1.0);
+        let started = std::time::Instant::now();
+        let alive = check_upstream_health(&up, 0, None, "example.com", 1, false).await;
+        assert!(!alive, "收不到任何字节应判死");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "必须在截止时间附近返回，耗时 {:?}",
+            started.elapsed()
+        );
     }
 }
