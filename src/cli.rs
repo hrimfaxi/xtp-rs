@@ -954,6 +954,31 @@ fn check_duplicate_cidr_keys<'a>(
     Ok(())
 }
 
+/// SOCKS5 用户名/密码必须成对且非空；长度按 RFC 1929 的 ULEN/PLEN 以字节计。
+/// 只配一半时 `socks5_*_credentials()` 会返回 None，静默退化成无认证。
+fn validate_socks5_credential_pair(
+    user_name: &str,
+    pass_name: &str,
+    user: &Option<String>,
+    pass: &Option<String>,
+) -> Result<()> {
+    match (user, pass) {
+        (Some(u), Some(p)) => {
+            for (name, value) in [(user_name, u), (pass_name, p)] {
+                if value.is_empty() || value.len() > 255 {
+                    bail!(
+                        "{name} must be 1..=255 bytes (RFC 1929), got {} bytes",
+                        value.len()
+                    );
+                }
+            }
+        }
+        (None, None) => {}
+        _ => bail!("{user_name} and {pass_name} must be set together"),
+    }
+    Ok(())
+}
+
 /// 校验 upstream 列表非空且 id 非空、不重复（供 `validate` 与 `build_upstream_set` 共用）。
 fn validate_upstream_ids(upstreams: &[UpstreamConfig]) -> Result<()> {
     if upstreams.is_empty() {
@@ -1266,20 +1291,20 @@ impl Config {
         }
 
         // 入站凭据必须成对；空值等于"看起来有认证、实际谁都能过"，比不配更危险。
-        match (&self.socks5_in_user, &self.socks5_in_password) {
-            (Some(u), Some(p)) => {
-                for (name, value) in [("socks5_in_user", u), ("socks5_in_password", p)] {
-                    if value.is_empty() || value.len() > 255 {
-                        bail!(
-                            "{name} must be 1..=255 bytes (RFC 1929), got {} bytes",
-                            value.len()
-                        );
-                    }
-                }
-            }
-            (None, None) => {}
-            _ => bail!("socks5_in_user and socks5_in_password must be set together"),
-        }
+        validate_socks5_credential_pair(
+            "socks5_in_user",
+            "socks5_in_password",
+            &self.socks5_in_user,
+            &self.socks5_in_password,
+        )?;
+        // 出站凭据同理：只配一半会让 socks5_credentials() 返回 None，
+        // 所有出站连接静默退化成无认证。
+        validate_socks5_credential_pair(
+            "socks5_user",
+            "socks5_password",
+            &self.socks5_user,
+            &self.socks5_password,
+        )?;
 
         // RFC 7617 规定 Basic 凭据的第一个冒号是分隔符，用户名不能含冒号。带冒号的
         // 用户名在 SOCKS5 侧（RFC 1929 有长度前缀）仍然有效，但 HTTP 侧永远认证不
@@ -1896,6 +1921,42 @@ addr = "127.0.0.1:1080"
         assert_eq!(cjk.chars().count(), 128);
         assert_eq!(cjk.len(), 384);
         let err = with(Some("a"), Some(&cjk))
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1..=255"), "{err}");
+    }
+
+    #[test]
+    fn socks5_outbound_credentials_validation() {
+        let with = |user: Option<&str>, pass: Option<&str>| Config {
+            socks5_user: user.map(str::to_string),
+            socks5_password: pass.map(str::to_string),
+            ..config_with_upstream()
+        };
+
+        // 合法：都不配（无认证），或成对且长度在 1..=255 字节
+        assert!(with(None, None).validate().is_ok());
+        assert!(with(Some("a"), Some("b")).validate().is_ok());
+        let max = "x".repeat(255);
+        assert!(with(Some(&max), Some(&max)).validate().is_ok());
+
+        // 只配一半：不能静默退化成无认证
+        for (u, p) in [(Some("a"), None), (None, Some("b"))] {
+            let err = with(u, p).validate().unwrap_err().to_string();
+            assert!(err.contains("must be set together"), "{err}");
+            assert!(err.contains("socks5_user"), "{err}");
+        }
+
+        // 空值：看起来有认证、实际谁都能过，比不配更危险
+        for (u, p) in [(Some(""), Some("b")), (Some("a"), Some(""))] {
+            let err = with(u, p).validate().unwrap_err().to_string();
+            assert!(err.contains("1..=255"), "{err}");
+        }
+
+        // 超长按字节而非字符计数（RFC 1929 的 ULEN/PLEN 是字节）
+        let too_long = "x".repeat(256);
+        let err = with(Some(&too_long), Some("b"))
             .validate()
             .unwrap_err()
             .to_string();
