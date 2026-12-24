@@ -18,20 +18,98 @@
 //! - 每会话最多缓存 8 包 / 64KB
 //! - 全局上限 4096 个 pending，溢出时按 deadline 批量淘汰到 75% 水位（最老优先，
 //!   不 flush——容量阀是 DoS 防线，QUIC 靠重传恢复）
+//! - 全局字节预算（默认 8 MiB，可配 `udp_sniff_max_total_bytes`）：条数上限
+//!   4096 × 每会话 64KB 理论可达 256MB，预算把常驻缓存硬顶在配置值以内，
+//!   超预算同样淘汰最老
 //! - recv 循环在收包间隙顺带执行周期清理（无独立定时器臂，仅 full 模式按 100ms
 //!   档位）；活跃流主要靠下一个数据包到达时的惰性过期判断保证 200ms 时效，
 //!   静默流最坏要等一次 reap + 下一收包才被 flush（机会式收紧，非严格周期）
 
 use dashmap::DashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio_util::bytes::Bytes;
 use tracing::{debug, trace, warn};
 
+/// pending 表：DashMap + 全局缓存字节计数。
+///
+/// 字节计数只经 `insert` / `remove` / `remove_if` 维护——直接拿 map
+/// 绕过这些方法会把预算算丢。读接口（`len` / `iter` 等）只读不改计数。
+pub(crate) struct PendingSniffTable {
+    map: DashMap<UdpSessionKey, PendingUdpSniff>,
+    total_bytes: AtomicUsize,
+    /// 字节预算淘汰的单飞标志：全表扫描 + 排序同一时刻只允许一个 task 执行。
+    evicting: AtomicBool,
+}
+
+impl PendingSniffTable {
+    pub(crate) fn new() -> Self {
+        Self {
+            map: DashMap::new(),
+            total_bytes: AtomicUsize::new(0),
+            evicting: AtomicBool::new(false),
+        }
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.total_bytes.load(Ordering::Acquire)
+    }
+
+    fn insert(&self, key: UdpSessionKey, pending: PendingUdpSniff) {
+        let new_bytes = pending.cached_bytes();
+        // 必须先计字节再让条目可见：反过来的话，淘汰方（不持 key_lock）
+        // 在 fetch_add 之前 remove 掉新条目，会对 0 做 fetch_sub，
+        // 把 total_bytes 绕成 usize::MAX，后续预算判断全部失效。
+        self.total_bytes.fetch_add(new_bytes, Ordering::AcqRel);
+        if let Some(old) = self.map.insert(key, pending) {
+            self.total_bytes
+                .fetch_sub(old.cached_bytes(), Ordering::AcqRel);
+        }
+    }
+
+    fn remove(&self, key: &UdpSessionKey) -> Option<PendingUdpSniff> {
+        let (_, pending) = self.map.remove(key)?;
+        self.total_bytes
+            .fetch_sub(pending.cached_bytes(), Ordering::AcqRel);
+        Some(pending)
+    }
+
+    fn remove_if(
+        &self,
+        key: &UdpSessionKey,
+        f: impl FnOnce(&UdpSessionKey, &PendingUdpSniff) -> bool,
+    ) -> Option<PendingUdpSniff> {
+        let (_, pending) = self.map.remove_if(key, f)?;
+        self.total_bytes
+            .fetch_sub(pending.cached_bytes(), Ordering::AcqRel);
+        Some(pending)
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &UdpSessionKey) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn iter(
+        &self,
+    ) -> impl Iterator<Item = dashmap::mapref::multiple::RefMulti<'_, UdpSessionKey, PendingUdpSniff>> + '_
+    {
+        self.map.iter()
+    }
+}
+
 // 共享的 UDP sniff 状态表：每个 UdpSessionKey 对应一个正在 sniff 中的会话。
-// 使用 DashMap 替代 tokio::sync::Mutex<HashMap> 以减少锁竞争。
-pub(crate) type PendingSniffMap = Arc<DashMap<UdpSessionKey, PendingUdpSniff>>;
+pub(crate) type PendingSniffMap = Arc<PendingSniffTable>;
 
 use crate::cli::QuicSniffMode;
 use crate::sniff::udp::{
@@ -47,24 +125,30 @@ pub(crate) struct PendingReplayBuffer {
 }
 
 impl PendingReplayBuffer {
-    // 接受 &[u8]，内部复制为 Bytes
-    pub(crate) fn new(first_payload: &[u8]) -> Self {
+    // 进缓存必须拷贝为精确大小的自有内存：收包路径是
+    // split_to(n).freeze()，Bytes::clone 只增引用计数，1200B 的 QUIC 包
+    // 会钉住整块 64~128KB 接收缓冲，按 len 记账的字节预算形同虚设。
+    // 仅 Full 模式 NeedMore 的包走这里（冷路径），热路径转发仍零拷贝。
+    pub(crate) fn new(first_payload: Bytes) -> Self {
+        let datagram = Bytes::copy_from_slice(&first_payload);
+        let cached_bytes = datagram.len();
         Self {
-            datagrams: vec![Bytes::copy_from_slice(first_payload)],
-            cached_bytes: first_payload.len(),
+            datagrams: vec![datagram],
+            cached_bytes,
         }
     }
 
-    // 接受 &[u8]，内部复制为 Bytes
-    pub(crate) fn push_datagram(&mut self, payload: &[u8]) -> bool {
+    // 同上：缓存的每个包都拷贝为自有内存（先判限额再拷，被拒的不拷）。
+    pub(crate) fn push_datagram(&mut self, payload: Bytes) -> bool {
         let next_bytes = self.cached_bytes.saturating_add(payload.len());
         if self.datagrams.len() >= UDP_SNIFF_MAX_CACHED_DATAGRAMS
             || next_bytes > UDP_SNIFF_MAX_CACHED_BYTES
         {
             return false;
         }
-        self.datagrams.push(Bytes::copy_from_slice(payload));
+        let datagram = Bytes::copy_from_slice(&payload);
         self.cached_bytes = next_bytes;
+        self.datagrams.push(datagram);
         true
     }
 
@@ -93,7 +177,7 @@ impl PendingUdpSniff {
     pub(crate) fn new(
         spec: UdpSessionSpec,
         sniffer: Box<dyn UdpSnifferSessionEngine>,
-        first_payload: &[u8],
+        first_payload: Bytes,
         pending_timeout: Duration,
     ) -> Self {
         Self {
@@ -105,7 +189,7 @@ impl PendingUdpSniff {
         }
     }
 
-    pub(crate) fn push_datagram(&mut self, payload: &[u8]) -> bool {
+    pub(crate) fn push_datagram(&mut self, payload: Bytes) -> bool {
         self.replay.push_datagram(payload)
     }
 
@@ -231,7 +315,7 @@ pub(crate) async fn handle_udp_client_payload(
     state: Arc<AppState>,
     pending_sniff: PendingSniffMap,
     spec: UdpSessionSpec,
-    payload: &[u8],
+    payload: &Bytes,
 ) {
     if state.runtime.udp.closed.load(Ordering::SeqCst) {
         return;
@@ -271,11 +355,11 @@ pub(crate) async fn handle_pending_udp_sniff(
     state: Arc<AppState>,
     pending_sniff: PendingSniffMap,
     spec: UdpSessionSpec,
-    payload: &[u8],
+    payload: &Bytes,
 ) -> bool {
     let key = spec.key;
 
-    let Some(mut pending) = pending_sniff.remove(&key).map(|e| e.1) else {
+    let Some(mut pending) = pending_sniff.remove(&key) else {
         return false;
     };
 
@@ -292,12 +376,27 @@ pub(crate) async fn handle_pending_udp_sniff(
         return true;
     }
 
-    if !pending.push_datagram(payload) {
+    // pending 已摘下（本会话字节已从全局计数扣除），push 后 insert 再加回。
+    // 检查必须把刚摘下的本会话字节算回来：只看 total + payload 会漏掉它，
+    // 放行后插回即把 total 顶过预算（每个在途会话最多可超一个单会话上限）。
+    // 超全局预算或超单会话上限都放弃缓存：flush 已有包并转发当前包。
+    let budget = state.config.udp_sniff_max_total_bytes;
+    if pending_sniff
+        .total_bytes()
+        .saturating_add(pending.cached_bytes())
+        .saturating_add(payload.len())
+        > budget
+        || !pending.push_datagram(payload.clone())
+    {
         debug!(
             kind = ?key.kind,
             client = %key.client_addr,
             target = %key.target_addr,
-            "UDP sniff pending too large"
+            total_bytes = pending_sniff.total_bytes(),
+            cached_bytes = pending.cached_bytes(),
+            payload_len = payload.len(),
+            budget = budget,
+            "UDP sniff pending too large or global byte budget exhausted"
         );
 
         flush_pending_udp_sniff(state.clone(), pending).await;
@@ -378,7 +477,7 @@ pub(crate) async fn handle_new_udp_sniff(
     state: Arc<AppState>,
     pending_sniff: PendingSniffMap,
     spec: UdpSessionSpec,
-    payload: &[u8],
+    payload: &Bytes,
 ) -> bool {
     let key = spec.key;
 
@@ -421,6 +520,28 @@ pub(crate) async fn handle_new_udp_sniff(
             UdpSniffOutcome::NeedMore { protocol } => {
                 match state.config.quic_sniff_mode {
                     QuicSniffMode::Full => {
+                        // 全局字节预算：放不下就不建 pending，按 IP 直接转发
+                        // （不缓存 = 不占内存；QUIC 客户端重传时再试）。
+                        let budget = state.config.udp_sniff_max_total_bytes;
+                        if pending_sniff.total_bytes() + payload.len() > budget {
+                            enforce_pending_udp_sniff_byte_budget(
+                                pending_sniff.clone(),
+                                budget,
+                                payload.len(),
+                            );
+                        }
+                        if pending_sniff.total_bytes() + payload.len() > budget {
+                            debug!(
+                                sniffer = sniffer.name(),
+                                kind = ?key.kind,
+                                total_bytes = pending_sniff.total_bytes(),
+                                budget = budget,
+                                "UDP sniff skip: global byte budget exhausted"
+                            );
+                            forward_udp_payload(state, spec, payload).await;
+                            return true;
+                        }
+
                         debug!(
                             sniffer = sniffer.name(),
                             protocol = udp_sniff_protocol_name(protocol),
@@ -436,8 +557,12 @@ pub(crate) async fn handle_new_udp_sniff(
                         // 牺牲至多约一个 pending 窗口的时延换取识别率（仿效 xray-core full 模式）。
                         let pending_timeout =
                             Duration::from_millis(state.config.quic_sniff_pending_timeout_ms);
-                        let pending =
-                            PendingUdpSniff::new(spec, sniff_session, payload, pending_timeout);
+                        let pending = PendingUdpSniff::new(
+                            spec,
+                            sniff_session,
+                            payload.clone(),
+                            pending_timeout,
+                        );
                         pending_sniff.insert(key, pending);
                         enforce_pending_udp_sniff_capacity(pending_sniff);
                         return true;
@@ -529,7 +654,7 @@ pub(crate) async fn reap_pending_udp_sniff(
             );
             continue;
         };
-        if let Some((_, pending)) = pending_sniff.remove_if(&key, |_, p| p.expired()) {
+        if let Some(pending) = pending_sniff.remove_if(&key, |_, p| p.expired()) {
             debug!(
                 kind = ?pending.spec.key.kind,
                 client = %pending.spec.key.client_addr,
@@ -543,6 +668,73 @@ pub(crate) async fn reap_pending_udp_sniff(
     }
 
     enforce_pending_udp_sniff_capacity(pending_sniff);
+}
+
+/// 字节预算淘汰：新包尚未入表，按「已有字节 + `incoming_bytes`」判断。
+/// 超 `max_total_bytes` 时按 deadline 批量降到 75% 水位，
+/// 直到降到水位且新包放得下为止。单飞：并发撞墙时只有一个 task 扫表。
+pub(crate) fn enforce_pending_udp_sniff_byte_budget(
+    pending_sniff: PendingSniffMap,
+    max_total_bytes: usize,
+    incoming_bytes: usize,
+) {
+    let total = pending_sniff.total_bytes();
+    // 只看已有 total 会在「预算接近满但未超」时提前返回，
+    // 新包永远挤不进去，直到旧条目自然超时。
+    if total.saturating_add(incoming_bytes) <= max_total_bytes {
+        return;
+    }
+    // 单飞：淘汰要遍历全表 + 分配排序，泛洪撞墙时几十个并发 task 各扫
+    // 一遍会先把 CPU 打满。抢不到的直接返回，调用方复查预算仍不过就
+    // 按 IP 直通（丢的是嗅探识别，不丢包，QUIC 重传时再试）。
+    if pending_sniff
+        .evicting
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    // RAII 复位：函数中途提前返回也会在 drop 时放锁，
+    // 不依赖「末尾记得 store」的纪律。
+    struct Reset<'a>(&'a AtomicBool);
+    impl<'a> Drop for Reset<'a> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _guard = Reset(&pending_sniff.evicting);
+
+    let target = max_total_bytes * 3 / 4;
+
+    let mut by_deadline: Vec<(Instant, UdpSessionKey)> = pending_sniff
+        .iter()
+        .map(|entry| (entry.value().deadline, *entry.key()))
+        .collect();
+    by_deadline.sort_unstable_by_key(|(deadline, _)| *deadline);
+
+    let mut dropped = 0usize;
+    let mut freed = 0usize;
+    for (_, key) in by_deadline {
+        // 两个条件都要满足才停：降到水位，且给新包腾出空间
+        //（预算贴近 64 KiB 下限时，仅 <= 水位不保证新包放得下）。
+        let total = pending_sniff.total_bytes();
+        if total <= target && total.saturating_add(incoming_bytes) <= max_total_bytes {
+            break;
+        }
+        if let Some(p) = pending_sniff.remove(&key) {
+            dropped += 1;
+            freed += p.cached_bytes();
+        }
+    }
+    if dropped > 0 {
+        warn!(
+            dropped = dropped,
+            freed_bytes = freed,
+            remaining_bytes = pending_sniff.total_bytes(),
+            watermark = target,
+            "UDP sniff pending over global byte budget, batch-dropped oldest"
+        );
+    }
 }
 
 /// 饱和时批量淘汰到 75% 水位，摊还掉旧实现「每溢出一条 O(n) 扫全表」的成本。
@@ -607,40 +799,43 @@ mod tests {
     // ---- PendingReplayBuffer ----
     #[test]
     fn replay_buffer_starts_with_one_datagram() {
-        let buf = PendingReplayBuffer::new(b"hello");
+        let buf = PendingReplayBuffer::new(Bytes::from_static(b"hello"));
         assert_eq!(buf.datagram_count(), 1);
         assert_eq!(buf.cached_bytes(), 5);
     }
 
     #[test]
     fn push_within_limits() {
-        let mut buf = PendingReplayBuffer::new(b"a");
-        assert!(buf.push_datagram(b"b"));
+        let mut buf = PendingReplayBuffer::new(Bytes::from_static(b"a"));
+        assert!(buf.push_datagram(Bytes::from_static(b"b")));
         assert_eq!(buf.datagram_count(), 2);
     }
 
     #[test]
     fn push_exceeds_count() {
-        let mut buf = PendingReplayBuffer::new(b"a");
+        let mut buf = PendingReplayBuffer::new(Bytes::from_static(b"a"));
         for _ in 0..UDP_SNIFF_MAX_CACHED_DATAGRAMS - 1 {
-            assert!(buf.push_datagram(b"x"));
+            assert!(buf.push_datagram(Bytes::from_static(b"x")));
         }
-        assert!(!buf.push_datagram(b"overflow"));
+        assert!(!buf.push_datagram(Bytes::from_static(b"overflow")));
     }
 
     #[test]
     fn push_exceeds_bytes() {
         let big = vec![0u8; UDP_SNIFF_MAX_CACHED_BYTES];
-        let mut buf = PendingReplayBuffer::new(&big[..]);
-        assert!(!buf.push_datagram(b"x"));
+        let mut buf = PendingReplayBuffer::new(Bytes::copy_from_slice(&big));
+        assert!(!buf.push_datagram(Bytes::from_static(b"x")));
     }
 
     #[test]
     fn into_datagrams_preserves_order() {
-        let mut buf = PendingReplayBuffer::new(b"first");
-        buf.push_datagram(b"second");
+        let mut buf = PendingReplayBuffer::new(Bytes::from_static(b"first"));
+        buf.push_datagram(Bytes::from_static(b"second"));
         let datagrams = buf.into_datagrams();
-        assert_eq!(datagrams, vec![b"first".to_vec(), b"second".to_vec()]);
+        assert_eq!(
+            datagrams,
+            vec![Bytes::from_static(b"first"), Bytes::from_static(b"second")]
+        );
     }
 
     // ---- PendingUdpSniff ----
@@ -648,7 +843,7 @@ mod tests {
         PendingUdpSniff::new(
             spec,
             Box::new(DummySniffer),
-            payload,
+            Bytes::copy_from_slice(payload),
             Duration::from_secs(5),
         )
     }
@@ -692,7 +887,7 @@ mod tests {
     // ---- enforce_pending_udp_sniff_capacity ----
     #[test]
     fn enforce_removes_oldest_when_over_capacity() {
-        let map = Arc::new(DashMap::new());
+        let map: PendingSniffMap = Arc::new(PendingSniffTable::new());
         let total = UDP_SNIFF_MAX_PENDING_SESSIONS + 2;
         for i in 0..total {
             let spec = UdpSessionSpec::for_tproxy(
@@ -716,7 +911,7 @@ mod tests {
     /// 饱和时一次降到 75% 水位，而不是只挤掉 1 条——后续插入不必每条都扫全表。
     #[test]
     fn enforce_batch_drops_to_watermark() {
-        let map: PendingSniffMap = Arc::new(DashMap::new());
+        let map: PendingSniffMap = Arc::new(PendingSniffTable::new());
         let total = UDP_SNIFF_MAX_PENDING_SESSIONS + 1;
         for i in 0..total {
             let spec = UdpSessionSpec::for_tproxy(
@@ -765,7 +960,7 @@ mod tests {
 
         // 多轮提高命中竞态的概率；单轮窗口太窄可能碰不到。
         for round in 0..32 {
-            let map: PendingSniffMap = Arc::new(DashMap::new());
+            let map: PendingSniffMap = Arc::new(PendingSniffTable::new());
             let total = UDP_SNIFF_MAX_PENDING_SESSIONS + 1;
             for i in 0..total {
                 let spec = UdpSessionSpec::for_tproxy(
@@ -839,7 +1034,7 @@ mod tests {
     // ---- capacity enforcement 留下较新项 ----
     #[test]
     fn enforce_keeps_newer_items() {
-        let map: PendingSniffMap = Arc::new(DashMap::new());
+        let map: PendingSniffMap = Arc::new(PendingSniffTable::new());
         let total = UDP_SNIFF_MAX_PENDING_SESSIONS + 3;
         for i in 0..total {
             let spec = UdpSessionSpec::for_tproxy(
@@ -916,7 +1111,7 @@ addr = "127.0.0.1:1"
         let mut idle_pending = mk_pending(idle_spec, b"idle-pkt");
         idle_pending.deadline = Instant::now() - Duration::from_secs(1);
 
-        let pending_sniff: PendingSniffMap = Arc::new(DashMap::new());
+        let pending_sniff: PendingSniffMap = Arc::new(PendingSniffTable::new());
         pending_sniff.insert(busy_key, busy_pending);
         pending_sniff.insert(idle_key, idle_pending);
 
@@ -1012,9 +1207,14 @@ addr = "127.0.0.1:1"
         );
         with_rules.udp_sniffers = vec![Arc::new(AlwaysNeedMore)];
         let state = Arc::new(with_rules);
-        let pending_sniff: PendingSniffMap = Arc::new(DashMap::new());
-        let handled =
-            handle_new_udp_sniff(state.clone(), pending_sniff.clone(), mk_spec(), b"pkt").await;
+        let pending_sniff: PendingSniffMap = Arc::new(PendingSniffTable::new());
+        let handled = handle_new_udp_sniff(
+            state.clone(),
+            pending_sniff.clone(),
+            mk_spec(),
+            &Bytes::from_static(b"pkt"),
+        )
+        .await;
         assert!(
             handled,
             "域名规则需要 host 时，IP 直连也应进入嗅探并建 pending"
@@ -1027,13 +1227,231 @@ addr = "127.0.0.1:1"
         assert!(!no_rules.need_geosite_sniff());
         no_rules.udp_sniffers = vec![Arc::new(AlwaysNeedMore)];
         let state = Arc::new(no_rules);
-        let pending_sniff: PendingSniffMap = Arc::new(DashMap::new());
-        let handled =
-            handle_new_udp_sniff(state.clone(), pending_sniff.clone(), mk_spec(), b"pkt").await;
+        let pending_sniff: PendingSniffMap = Arc::new(PendingSniffTable::new());
+        let handled = handle_new_udp_sniff(
+            state.clone(),
+            pending_sniff.clone(),
+            mk_spec(),
+            &Bytes::from_static(b"pkt"),
+        )
+        .await;
         assert!(!handled, "无域名规则时 IP 直连应跳过嗅探");
         assert!(pending_sniff.is_empty(), "跳过嗅探时不应创建 pending");
 
         state.runtime.udp.shutdown(Duration::from_secs(1)).await;
+    }
+
+    /// 全局字节预算：超限时按 deadline 批量降到 75% 水位。
+    #[test]
+    fn enforce_byte_budget_drops_to_watermark() {
+        let map: PendingSniffMap = Arc::new(PendingSniffTable::new());
+        // 每条 64KiB，插 32 条 = 2 MiB；预算 1 MiB → 水位 768 KiB
+        let per = 64 * 1024usize;
+        let budget = 1024 * 1024usize;
+        let count = 32usize;
+        for i in 0..count {
+            let spec = UdpSessionSpec::for_tproxy(
+                format!("127.0.0.1:{}", 5000 + i).parse().unwrap(),
+                "10.0.0.1:443".parse().unwrap(),
+            );
+            let mut pending = mk_pending(spec, &vec![0u8; per]);
+            pending.deadline = Instant::now() + Duration::from_secs(i as u64);
+            map.insert(pending.spec.key, pending);
+        }
+        assert_eq!(map.total_bytes(), per * count);
+
+        enforce_pending_udp_sniff_byte_budget(map.clone(), budget, 0);
+
+        let watermark = budget * 3 / 4;
+        assert!(
+            map.total_bytes() <= watermark,
+            "字节应降到水位之下：{} > {watermark}",
+            map.total_bytes()
+        );
+        assert!(map.total_bytes() > 0, "不应清空");
+        // 最老被淘汰，最新保留
+        let oldest = UdpSessionSpec::for_tproxy(
+            "127.0.0.1:5000".parse().unwrap(),
+            "10.0.0.1:443".parse().unwrap(),
+        )
+        .key;
+        let newest = UdpSessionSpec::for_tproxy(
+            format!("127.0.0.1:{}", 5000 + count - 1).parse().unwrap(),
+            "10.0.0.1:443".parse().unwrap(),
+        )
+        .key;
+        assert!(!map.contains_key(&oldest));
+        assert!(map.contains_key(&newest));
+    }
+
+    /// 回归：预算「接近满但未超」时也必须为新包腾位。
+    /// 旧实现只看已有 total（60 <= 64 提前返回），新流永远挤不进去。
+    #[test]
+    fn byte_budget_evicts_to_fit_incoming_packet() {
+        let map: PendingSniffMap = Arc::new(PendingSniffTable::new());
+        let budget = 64 * 1024usize;
+        // 4 × 15 KiB = 60 KiB，未超预算，但塞不下 10 KiB 新包
+        let per = 15 * 1024usize;
+        for i in 0..4 {
+            let spec = UdpSessionSpec::for_tproxy(
+                format!("127.0.0.1:{}", 7000 + i).parse().unwrap(),
+                "10.0.0.1:443".parse().unwrap(),
+            );
+            let mut pending = mk_pending(spec, &vec![0u8; per]);
+            pending.deadline = Instant::now() + Duration::from_secs(i as u64);
+            map.insert(pending.spec.key, pending);
+        }
+        assert_eq!(map.total_bytes(), per * 4);
+
+        let incoming = 10 * 1024usize;
+        enforce_pending_udp_sniff_byte_budget(map.clone(), budget, incoming);
+
+        assert!(
+            map.total_bytes().saturating_add(incoming) <= budget,
+            "淘汰后新包必须放得下：{} + {incoming} > {budget}",
+            map.total_bytes()
+        );
+        assert!(map.total_bytes() > 0, "不应清空");
+    }
+
+    /// 回归：follow-up 包的预算检查必须算上本会话刚摘下的 cached_bytes。
+    /// 旧检查只看 total + payload：两个 32 KiB 会话占满 64 KiB 预算时，
+    /// 摘下 A 后 total=32 KiB，1 KiB 包通过检查，插回后 total 顶到 65 KiB。
+    #[tokio::test]
+    async fn followup_budget_check_counts_session_own_bytes() {
+        let cfg: crate::cli::Config = toml::from_str(
+            r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+proxy_mode = "bypass"
+udp_sniff_max_total_bytes = 65536
+
+[[upstream]]
+id = "u1"
+addr = "127.0.0.1:1"
+"#,
+        )
+        .unwrap();
+        let state = Arc::new(AppState::build(cfg, String::new()).await.unwrap());
+
+        let target_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_sock.local_addr().unwrap();
+        let reply_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let listen_addr = reply_sock.local_addr().unwrap();
+
+        let mk_spec = |client_port: u16| {
+            UdpSessionSpec::for_port_forward(
+                listen_addr,
+                format!("127.0.0.1:{client_port}").parse().unwrap(),
+                target_addr,
+                reply_sock.clone(),
+            )
+        };
+
+        // 两个 32 KiB 会话占满 64 KiB 预算
+        let pending_sniff: PendingSniffMap = Arc::new(PendingSniffTable::new());
+        let a_spec = mk_spec(42001);
+        let b_spec = mk_spec(42002);
+        pending_sniff.insert(
+            a_spec.key,
+            mk_pending(a_spec.clone(), &vec![0u8; 32 * 1024]),
+        );
+        pending_sniff.insert(
+            b_spec.key,
+            mk_pending(b_spec.clone(), &vec![0u8; 32 * 1024]),
+        );
+        assert_eq!(pending_sniff.total_bytes(), 64 * 1024);
+
+        // A 的 follow-up：摘下 A 后 total=32 KiB，旧检查 33 <= 64 放行 → 插回 65 KiB；
+        // 新检查 32 + 32 + 6 > 64 → 放弃缓存（flush + 转发），A 离开 pending 表。
+        let handled = handle_pending_udp_sniff(
+            state.clone(),
+            pending_sniff.clone(),
+            a_spec.clone(),
+            &Bytes::from_static(b"follow"),
+        )
+        .await;
+        assert!(handled, "已有 pending 的包应被处理");
+        assert!(
+            !pending_sniff.contains_key(&a_spec.key),
+            "超预算时应放弃缓存并 flush，而不是插回"
+        );
+        assert_eq!(pending_sniff.total_bytes(), 32 * 1024, "应只剩 B 的 32 KiB");
+
+        state.runtime.udp.shutdown(Duration::from_secs(1)).await;
+    }
+
+    /// insert/remove 必须维护全局字节计数，否则预算会算丢。
+    #[test]
+    fn table_tracks_total_bytes_on_insert_remove() {
+        let map: PendingSniffMap = Arc::new(PendingSniffTable::new());
+        assert_eq!(map.total_bytes(), 0);
+
+        let spec = UdpSessionSpec::for_tproxy(
+            "127.0.0.1:6000".parse().unwrap(),
+            "10.0.0.1:443".parse().unwrap(),
+        );
+        let pending = mk_pending(spec.clone(), b"12345");
+        assert_eq!(pending.cached_bytes(), 5);
+        map.insert(pending.spec.key, pending);
+        assert_eq!(map.total_bytes(), 5);
+
+        // 覆盖写同 key：必须在旧条目还在表里时发生，扣旧加新按新条目重算
+        //（漏扣旧条目会得 5 + 10 = 15）
+        map.insert(spec.key, mk_pending(spec.clone(), b"1234567890"));
+        assert_eq!(
+            map.total_bytes(),
+            10,
+            "覆盖写应按新条目重算，漏扣旧条目会得到 15"
+        );
+
+        let removed = map.remove(&spec.key).expect("present");
+        assert_eq!(removed.cached_bytes(), 10);
+        assert_eq!(map.total_bytes(), 0);
+
+        // remove_if 需要表里有条目，重新插一条 10 字节的
+        map.insert(spec.key, mk_pending(spec.clone(), b"1234567890"));
+        assert_eq!(map.total_bytes(), 10);
+
+        // remove_if 条件不匹配：不删、不扣
+        assert!(map.remove_if(&spec.key, |_, _| false).is_none());
+        assert_eq!(map.total_bytes(), 10);
+        assert!(map.contains_key(&spec.key));
+
+        // remove_if 条件匹配：删且扣
+        assert!(
+            map.remove_if(&spec.key, |_, p| p.cached_bytes() == 10)
+                .is_some()
+        );
+        assert_eq!(map.total_bytes(), 0);
+    }
+
+    /// 回归：进缓存的 Bytes 必须是自有内存，不能引用调用方的底层缓冲。
+    /// 收包路径是 split_to(n).freeze()，clone 只增引用计数——1200B 的
+    /// QUIC 包会钉住整块 64~128KB 接收缓冲，按 len 记账的字节预算形同虚设。
+    #[test]
+    fn replay_buffer_owns_backing_memory() {
+        let mut shared_buf = tokio_util::bytes::BytesMut::with_capacity(64 * 1024);
+        shared_buf.extend_from_slice(b"first-pkt");
+        let shared = shared_buf.freeze();
+
+        let mut replay = PendingReplayBuffer::new(shared.clone());
+        assert_ne!(
+            replay.datagrams[0].as_ptr(),
+            shared.as_ptr(),
+            "new() 应拷贝为自有内存"
+        );
+        assert_eq!(&replay.datagrams[0][..], b"first-pkt");
+
+        let mut shared2_buf = tokio_util::bytes::BytesMut::with_capacity(64 * 1024);
+        shared2_buf.extend_from_slice(b"second-pkt");
+        let shared2 = shared2_buf.freeze();
+        assert!(replay.push_datagram(shared2.clone()));
+        assert_ne!(
+            replay.datagrams[1].as_ptr(),
+            shared2.as_ptr(),
+            "push_datagram() 应拷贝为自有内存"
+        );
     }
 
     // NOTE: 同 key 并发安全性由 run_udp_loop / run_udp_port_forward 中的

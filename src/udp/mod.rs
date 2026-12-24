@@ -28,7 +28,9 @@ use crate::socket_factory::create_direct_udp_socket;
 use crate::socks5::{Socks5ReplyError, Socks5UdpAssoc, socks5_udp_associate_for_client};
 use crate::state::AppState;
 use crate::udp::fake::FakeUdpManager;
-use crate::udp::pending::{PendingSniffMap, handle_udp_client_payload, reap_pending_udp_sniff};
+use crate::udp::pending::{
+    PendingSniffMap, PendingSniffTable, handle_udp_client_payload, reap_pending_udp_sniff,
+};
 use crate::udp::tproxy::TProxyUdpSocket;
 use crate::util::{
     UDP_RECV_BUF_SIZE, hex_encode, is_anyhow_emsgsize, is_io_emsgsize, new_udp_buf, now_secs,
@@ -976,7 +978,7 @@ pub async fn run_udp_loop(
     // 防同 key 并发
     let key_locks: UdpKeyLocks = Arc::new(DashMap::new());
     // 共享 sniff 状态
-    let pending_sniff = Arc::new(DashMap::new());
+    let pending_sniff: PendingSniffMap = Arc::new(PendingSniffTable::new());
     let mut last_pending_reap = Instant::now();
     let mut pending_reap_task: Option<tokio::task::JoinHandle<()>> = None;
 
@@ -1069,7 +1071,7 @@ pub async fn run_udp_port_forward(
     const UDP_PACKET_TASK_LIMIT: usize = 4096;
     let packet_sem = Arc::new(tokio::sync::Semaphore::new(UDP_PACKET_TASK_LIMIT));
     let key_locks: UdpKeyLocks = Arc::new(DashMap::new());
-    let pending_sniff = Arc::new(DashMap::new());
+    let pending_sniff: PendingSniffMap = Arc::new(PendingSniffTable::new());
     let mut last_pending_reap = Instant::now();
     let mut pending_reap_task: Option<tokio::task::JoinHandle<()>> = None;
 

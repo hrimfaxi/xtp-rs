@@ -161,6 +161,12 @@ quic_sniff_mode = "none"
 # 行为退化为近似 besteffort（每条流只试首包）。
 # quic_sniff_pending_timeout_ms = 200
 
+# 全局 pending 缓存字节预算（字节），默认 8 MiB，下限 64 KiB。
+# 条数上限 4096 × 每会话 64KB 理论可达 256MB；此预算把常驻缓存硬顶在
+# 配置值以内，防止局域网大 UDP 包把 128MB 路由器撑爆。
+# 超预算按最老优先批量淘汰到 75% 水位（不 flush，QUIC 靠重传恢复）。
+# udp_sniff_max_total_bytes = 8388608
+
 # 下面的旧布尔开关已被 quic_sniff_mode 取代，不再支持：
 #   旧 sniff_quic_sni = true  →  quic_sniff_mode = "full"
 #   旧 sniff_quic_sni = false →  quic_sniff_mode = "none"

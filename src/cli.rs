@@ -326,6 +326,15 @@ pub struct Config {
     /// 设为 0 时 pending 创建即失效，行为退化为近似 besteffort。
     pub quic_sniff_pending_timeout_ms: u64,
 
+    #[serde(default = "default_udp_sniff_max_total_bytes")]
+    /// 全局 pending 缓存字节预算（字节），默认 8 MiB。
+    ///
+    /// 条数上限 4096 × 每会话 64KB 理论可达 256MB；此预算把常驻缓存硬顶在
+    /// 配置值以内，防止局域网大 UDP 包把低内存路由器撑爆。超预算时按
+    /// deadline 批量淘汰最老 pending 到 75% 水位（与条数溢出同一策略，不 flush）。
+    /// 下限 64 KiB（单会话缓存上限），防止配成过小导致嗅探完全不可用。
+    pub udp_sniff_max_total_bytes: usize,
+
     #[serde(
         default = "default_socks5_udp_reply_watchdog_secs",
         alias = "udp_session_idle_timeout_secs"
@@ -768,6 +777,10 @@ pub fn default_quic_sniff_pending_timeout_ms() -> u64 {
     200
 }
 
+pub fn default_udp_sniff_max_total_bytes() -> usize {
+    8 * 1024 * 1024
+}
+
 pub fn default_tcp_peek_buffer_size() -> usize {
     32 * 1024
 }
@@ -1070,6 +1083,14 @@ impl Config {
 
         if self.quic_weight > 100 {
             bail!("quic_weight must be in range 0..=100");
+        }
+
+        // 单会话缓存上限 64KB；预算低于它则每个 pending 都可能放不下。
+        if self.udp_sniff_max_total_bytes < 64 * 1024 {
+            bail!(
+                "udp_sniff_max_total_bytes must be >= 65536 (64 KiB, one session cache cap), got {}",
+                self.udp_sniff_max_total_bytes
+            );
         }
 
         if !(10..=3600).contains(&self.quic_stale_secs) {
@@ -1516,6 +1537,7 @@ mod tests {
             sniff_http_host: false,
             quic_sniff_mode: QuicSniffMode::None,
             quic_sniff_pending_timeout_ms: 200,
+            udp_sniff_max_total_bytes: default_udp_sniff_max_total_bytes(),
             socks5_udp_reply_watchdog_secs: 31,
             tcp_peek_buffer_size: 32 * 1024,
             tls_sniff_peek_len: 2048,
@@ -2483,6 +2505,23 @@ addr = "127.0.0.1:1080"
             "旧键不应误报 unknown"
         );
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn udp_sniff_max_total_bytes_validation() {
+        let mut ok = minimal_config();
+        ok.udp_sniff_max_total_bytes = 8 * 1024 * 1024;
+        assert!(ok.validate().is_ok());
+
+        // 下限 = 单会话缓存上限 64KiB：再小则一个 pending 都可能放不下
+        let mut edge = minimal_config();
+        edge.udp_sniff_max_total_bytes = 64 * 1024;
+        assert!(edge.validate().is_ok());
+
+        let mut too_small = minimal_config();
+        too_small.udp_sniff_max_total_bytes = 64 * 1024 - 1;
+        let err = too_small.validate().unwrap_err().to_string();
+        assert!(err.contains("udp_sniff_max_total_bytes"), "{err}");
     }
 
     #[test]
