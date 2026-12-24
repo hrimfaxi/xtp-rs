@@ -16,7 +16,8 @@
 //! 关键常量：
 //! - pending 超时默认 200ms（可由 `quic_sniff_pending_timeout_ms` 配置）
 //! - 每会话最多缓存 8 包 / 64KB
-//! - 全局上限 4096 个 pending，溢出时淘汰最老条目
+//! - 全局上限 4096 个 pending，溢出时按 deadline 批量淘汰到 75% 水位（最老优先，
+//!   不 flush——容量阀是 DoS 防线，QUIC 靠重传恢复）
 //! - recv 循环在收包间隙顺带执行周期清理（无独立定时器臂，仅 full 模式按 100ms
 //!   档位）；活跃流主要靠下一个数据包到达时的惰性过期判断保证 200ms 时效，
 //!   静默流最坏要等一次 reap + 下一收包才被 flush（机会式收紧，非严格周期）
@@ -329,7 +330,7 @@ pub(crate) async fn handle_pending_udp_sniff(
             );
 
             pending_sniff.insert(key, pending);
-            enforce_pending_udp_sniff_capacity(pending_sniff).await;
+            enforce_pending_udp_sniff_capacity(pending_sniff);
         }
         UdpSniffOutcome::NotMatched => {
             // 对应 xray-core 的 ErrNoClue：不把它当"必定不是 QUIC"立即中止，
@@ -353,7 +354,7 @@ pub(crate) async fn handle_pending_udp_sniff(
                     "UDP sniff pending no_clue, waiting for more"
                 );
                 pending_sniff.insert(key, pending);
-                enforce_pending_udp_sniff_capacity(pending_sniff).await;
+                enforce_pending_udp_sniff_capacity(pending_sniff);
             }
         }
         UdpSniffOutcome::Failed { protocol, error } => {
@@ -438,7 +439,7 @@ pub(crate) async fn handle_new_udp_sniff(
                         let pending =
                             PendingUdpSniff::new(spec, sniff_session, payload, pending_timeout);
                         pending_sniff.insert(key, pending);
-                        enforce_pending_udp_sniff_capacity(pending_sniff).await;
+                        enforce_pending_udp_sniff_capacity(pending_sniff);
                         return true;
                     }
                     QuicSniffMode::BestEffort | QuicSniffMode::None => {
@@ -541,33 +542,51 @@ pub(crate) async fn reap_pending_udp_sniff(
         }
     }
 
-    enforce_pending_udp_sniff_capacity(pending_sniff).await;
+    enforce_pending_udp_sniff_capacity(pending_sniff);
 }
 
-pub(crate) async fn enforce_pending_udp_sniff_capacity(pending_sniff: PendingSniffMap) {
-    while pending_sniff.len() > UDP_SNIFF_MAX_PENDING_SESSIONS {
-        // deadline 与创建时间同序（超时窗口全局一致），故取最小 deadline 即最老条目；
-        // 若未来允许每条 pending 不同超时，语义会变为"最早过期"，届时需改写。
-        let oldest_key = pending_sniff
-            .iter()
-            .min_by_key(|entry| entry.value().deadline)
-            .map(|entry| *entry.key());
+/// 饱和时批量淘汰到 75% 水位，摊还掉旧实现「每溢出一条 O(n) 扫全表」的成本。
+///
+/// 每次 remove 前重读 `len` 逼近 `target`，不把 `drop_count` 冻结在入口：
+/// 不同 key 的收包 task 与 reap 会并发调用，固定条数会在竞争下把表清空过头。
+///
+/// 淘汰**不 flush** 缓冲包：容量阀是 DoS 防线，冲刷会把攻击流量放大成转发；
+/// 被丢的 QUIC Initial 由客户端重传恢复。与 reap 的「过期则 flush」刻意不同。
+pub(crate) fn enforce_pending_udp_sniff_capacity(pending_sniff: PendingSniffMap) {
+    let len = pending_sniff.len();
+    if len <= UDP_SNIFF_MAX_PENDING_SESSIONS {
+        return;
+    }
 
-        let Some(oldest_key) = oldest_key else {
+    // 饱和后批量淘汰到 75% 水位：后续 ~25% 容量的插入都不必再扫表。
+    let target = UDP_SNIFF_MAX_PENDING_SESSIONS * 3 / 4;
+
+    // deadline 与创建时间同序（超时窗口全局一致），故最小 deadline 即最老；
+    // 若未来允许每条 pending 不同超时，语义会变为"最早过期"，届时需改写。
+    let mut by_deadline: Vec<(Instant, UdpSessionKey)> = pending_sniff
+        .iter()
+        .map(|entry| (entry.value().deadline, *entry.key()))
+        .collect();
+    by_deadline.sort_unstable_by_key(|(deadline, _)| *deadline);
+
+    let mut dropped = 0usize;
+    for (_, key) in by_deadline {
+        // 并发调用方可能已在别的 task 里删过；以实时长度为准停在水位上。
+        if pending_sniff.len() <= target {
             break;
-        };
-
-        if let Some((_, pending)) = pending_sniff.remove(&oldest_key) {
-            warn!(
-                kind = ?oldest_key.kind,
-                client = %oldest_key.client_addr,
-                target = ?oldest_key.target_addr,
-                cached_datagrams = pending.datagram_count(),
-                cached_bytes = pending.cached_bytes(),
-                pending_len = pending_sniff.len(),
-                "UDP sniff pending overflow, dropping oldest immediately"
-            );
         }
+        if pending_sniff.remove(&key).is_some() {
+            dropped += 1;
+        }
+    }
+
+    if dropped > 0 {
+        warn!(
+            dropped = dropped,
+            remaining = pending_sniff.len(),
+            watermark = target,
+            "UDP sniff pending overflow, batch-dropped oldest entries to watermark"
+        );
     }
 }
 
@@ -671,8 +690,8 @@ mod tests {
     }
 
     // ---- enforce_pending_udp_sniff_capacity ----
-    #[tokio::test]
-    async fn enforce_removes_oldest_when_over_capacity() {
+    #[test]
+    fn enforce_removes_oldest_when_over_capacity() {
         let map = Arc::new(DashMap::new());
         let total = UDP_SNIFF_MAX_PENDING_SESSIONS + 2;
         for i in 0..total {
@@ -684,7 +703,7 @@ mod tests {
             pending.deadline = Instant::now() + Duration::from_secs(i as u64);
             map.insert(pending.spec.key, pending);
         }
-        enforce_pending_udp_sniff_capacity(map.clone()).await;
+        enforce_pending_udp_sniff_capacity(map.clone());
         assert!(map.len() <= UDP_SNIFF_MAX_PENDING_SESSIONS);
         let oldest_key = UdpSessionSpec::for_tproxy(
             "127.0.0.1:1000".parse().unwrap(),
@@ -692,6 +711,91 @@ mod tests {
         )
         .key;
         assert!(!map.contains_key(&oldest_key));
+    }
+
+    /// 饱和时一次降到 75% 水位，而不是只挤掉 1 条——后续插入不必每条都扫全表。
+    #[test]
+    fn enforce_batch_drops_to_watermark() {
+        let map: PendingSniffMap = Arc::new(DashMap::new());
+        let total = UDP_SNIFF_MAX_PENDING_SESSIONS + 1;
+        for i in 0..total {
+            let spec = UdpSessionSpec::for_tproxy(
+                format!("127.0.0.1:{}", 3000 + i).parse().unwrap(),
+                "10.0.0.1:443".parse().unwrap(),
+            );
+            let mut pending = mk_pending(spec, b"x");
+            pending.deadline = Instant::now() + Duration::from_secs(i as u64);
+            map.insert(pending.spec.key, pending);
+        }
+        enforce_pending_udp_sniff_capacity(map.clone());
+
+        let watermark = UDP_SNIFF_MAX_PENDING_SESSIONS * 3 / 4;
+        assert_eq!(
+            map.len(),
+            watermark,
+            "溢出后应批量降到 75% 水位 {watermark}，got {}",
+            map.len()
+        );
+
+        // 最老的被淘汰，最新的保留
+        let oldest = UdpSessionSpec::for_tproxy(
+            "127.0.0.1:3000".parse().unwrap(),
+            "10.0.0.1:443".parse().unwrap(),
+        )
+        .key;
+        let newest = UdpSessionSpec::for_tproxy(
+            format!("127.0.0.1:{}", 3000 + total - 1).parse().unwrap(),
+            "10.0.0.1:443".parse().unwrap(),
+        )
+        .key;
+        assert!(!map.contains_key(&oldest));
+        assert!(map.contains_key(&newest));
+    }
+
+    /// 回归：并发 enforce 不得把表清到水位之下。
+    ///
+    /// 用 OS 线程真并行 + 多轮：`enforce` 是纯同步函数，tokio 单线程
+    /// 会整段串行；即使 multi_thread，交叠窗口也很窄，单轮抓不稳。
+    /// 冻结 drop_count 时各 task 按入口 len 各删各的，列表收集时机不同
+    /// 会删到水位之下；live len 检查则每条删前重读，停在水位附近。
+    #[test]
+    fn concurrent_enforce_does_not_wipe_past_watermark() {
+        let watermark = UDP_SNIFF_MAX_PENDING_SESSIONS * 3 / 4;
+        let concurrency = 16usize;
+
+        // 多轮提高命中竞态的概率；单轮窗口太窄可能碰不到。
+        for round in 0..32 {
+            let map: PendingSniffMap = Arc::new(DashMap::new());
+            let total = UDP_SNIFF_MAX_PENDING_SESSIONS + 1;
+            for i in 0..total {
+                let spec = UdpSessionSpec::for_tproxy(
+                    format!("127.0.0.1:{}", 4000 + i).parse().unwrap(),
+                    "10.0.0.1:443".parse().unwrap(),
+                );
+                let mut pending = mk_pending(spec, b"x");
+                pending.deadline = Instant::now() + Duration::from_secs(i as u64);
+                map.insert(pending.spec.key, pending);
+            }
+
+            std::thread::scope(|s| {
+                for _ in 0..concurrency {
+                    let m = map.clone();
+                    s.spawn(move || {
+                        enforce_pending_udp_sniff_capacity(m);
+                    });
+                }
+            });
+
+            let len = map.len();
+            assert!(
+                len <= UDP_SNIFF_MAX_PENDING_SESSIONS,
+                "round {round}: 并发后仍不得超过上限，got {len}"
+            );
+            assert!(
+                len >= watermark - concurrency,
+                "round {round}: 并发淘汰清到水位之下太多：len={len}, watermark={watermark}"
+            );
+        }
     }
 
     // ---- sniffed_host 传播 ----
@@ -733,8 +837,8 @@ mod tests {
     }
 
     // ---- capacity enforcement 留下较新项 ----
-    #[tokio::test]
-    async fn enforce_keeps_newer_items() {
+    #[test]
+    fn enforce_keeps_newer_items() {
         let map: PendingSniffMap = Arc::new(DashMap::new());
         let total = UDP_SNIFF_MAX_PENDING_SESSIONS + 3;
         for i in 0..total {
@@ -747,7 +851,7 @@ mod tests {
             map.insert(pending.spec.key, pending);
         }
 
-        enforce_pending_udp_sniff_capacity(map.clone()).await;
+        enforce_pending_udp_sniff_capacity(map.clone());
 
         // 应保留较新的项
         let newest_spec = UdpSessionSpec::for_tproxy(
