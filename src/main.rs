@@ -240,10 +240,23 @@ impl ShutdownSignals {
     }
 }
 
-fn check_reload_stats_socket_mode(old_mode: u32, new_mode: u32) -> Result<()> {
+/// stats 监听器只在启动时绑定一次 socket，热重载无法安全地换绑：
+/// 改 mode 会留下旧权限的 socket，改 path 会让监听器仍绑旧路径而
+/// 上报进程按新配置写——报告静默丢失、旧文件残留。两者都要求重启。
+fn check_reload_stats_socket_config(
+    old_mode: u32,
+    new_mode: u32,
+    old_path: &str,
+    new_path: &str,
+) -> Result<()> {
     if new_mode != old_mode {
         anyhow::bail!(
             "stats_socket_mode cannot be changed on SIGHUP reload (current {old_mode:#o}, requested {new_mode:#o}); restart xtp-rs to apply"
+        );
+    }
+    if new_path != old_path {
+        anyhow::bail!(
+            "stats_socket_path cannot be changed on SIGHUP reload (current {old_path}, requested {new_path}); restart xtp-rs to apply"
         );
     }
     Ok(())
@@ -253,6 +266,7 @@ async fn reload_config(state: Arc<ArcSwap<AppState>>) -> Result<()> {
     let old_snapshot = state.load_full();
     let path = old_snapshot.config_path.clone();
     let old_stats_mode = old_snapshot.config.stats_socket_mode;
+    let old_stats_path = old_snapshot.config.stats_socket_path.clone();
 
     // 不要持有 old_snapshot 做太多事，这里只是拿 config path 与启动期只读配置。
     drop(old_snapshot);
@@ -265,7 +279,12 @@ async fn reload_config(state: Arc<ArcSwap<AppState>>) -> Result<()> {
     let mut config: Config = toml::from_str(&config_str).context("invalid config")?;
     config.normalize_geosite_tags();
     config.validate()?;
-    check_reload_stats_socket_mode(old_stats_mode, config.stats_socket_mode)?;
+    check_reload_stats_socket_config(
+        old_stats_mode,
+        config.stats_socket_mode,
+        &old_stats_path,
+        &config.stats_socket_path,
+    )?;
     warn_unknown_config_keys(&config_str, &config);
     warn_if_default_has_no_ipv6(&config);
     // 提前校验 log filter，失败时旧 generation 不动
@@ -341,10 +360,25 @@ mod tests {
 
     #[test]
     fn reload_rejects_stats_socket_mode_change() {
-        assert!(check_reload_stats_socket_mode(0o666, 0o666).is_ok());
-        let err = check_reload_stats_socket_mode(0o666, 0o600)
+        assert!(check_reload_stats_socket_config(0o666, 0o666, "/a.sock", "/a.sock").is_ok());
+        let err = check_reload_stats_socket_config(0o666, 0o600, "/a.sock", "/a.sock")
             .unwrap_err()
             .to_string();
         assert!(err.contains("restart xtp-rs"), "{err}");
+        assert!(err.contains("stats_socket_mode"), "{err}");
+    }
+
+    #[test]
+    fn reload_rejects_stats_socket_path_change() {
+        let err = check_reload_stats_socket_config(
+            0o666,
+            0o666,
+            "/run/xtp-rs/report.sock",
+            "/tmp/report.sock",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("restart xtp-rs"), "{err}");
+        assert!(err.contains("stats_socket_path"), "{err}");
     }
 }
