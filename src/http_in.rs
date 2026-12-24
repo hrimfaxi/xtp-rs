@@ -165,6 +165,9 @@ async fn relay_forward_response(
     let mut client_eof = false;
     loop {
         tokio::select! {
+            // biased：已就绪的响应必须先写完。否则客户端多余字节与响应同时就绪时，
+            // 客户端分支可能先赢并丢掉进行中的 download，响应被截断。
+            biased;
             res = &mut download => return res,
             // 客户端半关闭写半边是合法的：只关掉这个分支，回传任务不受影响。
             probed = client_read.read(&mut probe), if !client_eof => {
