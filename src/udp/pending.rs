@@ -385,10 +385,14 @@ pub(crate) async fn handle_new_udp_sniff(
         return false;
     }
 
-    let target_ip_direct = matches!(spec.routing, UdpRoutingMode::Auto)
-        && state.should_direct(spec.key.target_addr.ip(), None);
-
-    if target_ip_direct {
+    // IP 判直连时通常不必嗅探；但域名规则（geosite / force_*_domains）优先于
+    // IP 规则，need_geosite_sniff() 为真时仍要嗅探——与 TCP 路径一致。
+    // 否则中国 IP 上的 QUIC 若域名在 proxy_geosite_tags / force_socks5_domains
+    // 里会被静默直连，违反「域名规则优先」。
+    if matches!(spec.routing, UdpRoutingMode::Auto)
+        && state.should_direct(spec.key.target_addr.ip(), None)
+        && !state.need_geosite_sniff()
+    {
         return false;
     }
 
@@ -840,6 +844,90 @@ addr = "127.0.0.1:1"
         // 冲刷完成后 idle_key 的锁必须已释放
         let idle_lock = get_udp_key_lock(&key_locks, idle_key);
         assert!(idle_lock.try_lock().is_ok());
+
+        state.runtime.udp.shutdown(Duration::from_secs(1)).await;
+    }
+
+    /// 恒返回 NeedMore 的假 sniffer：用于断言「是否进入了嗅探路径」。
+    struct AlwaysNeedMore;
+    impl crate::sniff::udp::UdpSnifferEngine for AlwaysNeedMore {
+        fn name(&self) -> &'static str {
+            "always_need_more"
+        }
+        fn new_session(&self) -> Box<dyn UdpSnifferSessionEngine> {
+            struct S;
+            impl UdpSnifferSessionEngine for S {
+                fn feed(&mut self, _payload: &[u8]) -> UdpSniffOutcome {
+                    UdpSniffOutcome::NeedMore {
+                        protocol: UdpSniffProtocol::QuicSni,
+                    }
+                }
+            }
+            Box::new(S)
+        }
+    }
+
+    /// 回归：IP 按 force_direct 判直连时，配了域名规则仍必须嗅探。
+    /// 旧实现只看 should_direct(ip, None)，跳过 sniff 后 force_socks5_domains /
+    /// proxy geosite 对 QUIC 静默失效（域名规则优先于 IP 规则）。
+    #[tokio::test]
+    async fn direct_ip_still_sniffs_when_domain_rules_need_host() {
+        let cfg_toml = |with_domain_rules: bool| {
+            format!(
+                r#"
+listen = "127.0.0.1:10810"
+fwmark = 0
+quic_sniff_mode = "full"
+force_direct_ips = ["10.0.0.1"]
+force_socks5_domains = [{}]
+[[upstream]]
+id = "u1"
+addr = "127.0.0.1:1"
+"#,
+                if with_domain_rules {
+                    r#"".proxy.example""#
+                } else {
+                    ""
+                }
+            )
+        };
+
+        let mk_spec = || {
+            UdpSessionSpec::for_tproxy(
+                "192.168.1.2:54321".parse().unwrap(),
+                "10.0.0.1:443".parse().unwrap(),
+            )
+        };
+
+        // 1) 配了域名规则：IP 直连也必须喂 sniffer → NeedMore(full) → 建 pending
+        let mut with_rules = AppState::for_test(&cfg_toml(true));
+        assert!(with_rules.should_direct("10.0.0.1".parse().unwrap(), None));
+        assert!(
+            with_rules.need_geosite_sniff(),
+            "配了 force_socks5_domains 应需要域名嗅探"
+        );
+        with_rules.udp_sniffers = vec![Arc::new(AlwaysNeedMore)];
+        let state = Arc::new(with_rules);
+        let pending_sniff: PendingSniffMap = Arc::new(DashMap::new());
+        let handled =
+            handle_new_udp_sniff(state.clone(), pending_sniff.clone(), mk_spec(), b"pkt").await;
+        assert!(
+            handled,
+            "域名规则需要 host 时，IP 直连也应进入嗅探并建 pending"
+        );
+        assert_eq!(pending_sniff.len(), 1, "full 模式 NeedMore 应创建 pending");
+
+        // 2) 无域名规则：IP 直连 → 跳过嗅探，不建 pending
+        let mut no_rules = AppState::for_test(&cfg_toml(false));
+        assert!(no_rules.should_direct("10.0.0.1".parse().unwrap(), None));
+        assert!(!no_rules.need_geosite_sniff());
+        no_rules.udp_sniffers = vec![Arc::new(AlwaysNeedMore)];
+        let state = Arc::new(no_rules);
+        let pending_sniff: PendingSniffMap = Arc::new(DashMap::new());
+        let handled =
+            handle_new_udp_sniff(state.clone(), pending_sniff.clone(), mk_spec(), b"pkt").await;
+        assert!(!handled, "无域名规则时 IP 直连应跳过嗅探");
+        assert!(pending_sniff.is_empty(), "跳过嗅探时不应创建 pending");
 
         state.runtime.udp.shutdown(Duration::from_secs(1)).await;
     }
