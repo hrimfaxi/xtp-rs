@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use tracing::warn;
 
 use crate::upstream::{DEFAULT_STRATEGY_KEY, Upstream, UpstreamSet, UpstreamStrategy};
-use crate::util::{parse_ip_net_list, parse_ip_or_cidr};
+use crate::util::{canonical_domain, parse_ip_net_list, parse_ip_or_cidr};
 
 #[derive(Parser)]
 #[command(
@@ -969,6 +969,36 @@ fn check_duplicate_cidr_keys<'a>(
     Ok(())
 }
 
+/// 检查 `client_domain_routes` 单个客户端内层域名键规范化后是否有重复。
+///
+/// exact 与后缀是两张独立表：`example.com` 与 `.example.com` 语义不同，不算重复。
+/// 但大小写、首尾点等经 `canonical_domain` 归一后相同的键会静默互相覆盖，
+/// 保留哪个取决于 HashMap 迭代顺序，必须在启动时拒绝。
+fn check_duplicate_domain_keys<'a>(
+    keys: impl Iterator<Item = &'a String>,
+    section: &str,
+) -> Result<()> {
+    let mut seen_exact: HashMap<String, &'a str> = HashMap::new();
+    let mut seen_suffix: HashMap<String, &'a str> = HashMap::new();
+    for key in keys {
+        let (seen, norm) = if let Some(stripped) = key.strip_prefix('.') {
+            (&mut seen_suffix, canonical_domain(stripped))
+        } else {
+            (&mut seen_exact, canonical_domain(key))
+        };
+        if let Some(prev) = seen.insert(norm, key.as_str()) {
+            bail!(
+                "duplicate domain in {}: '{}' and '{}' are the same after normalization; \
+                 which one wins would depend on map iteration order, keep only one",
+                section,
+                prev,
+                key
+            );
+        }
+    }
+    Ok(())
+}
+
 /// SOCKS5 用户名/密码必须成对且非空；长度按 RFC 1929 的 ULEN/PLEN 以字节计。
 /// 只配一半时 `socks5_*_credentials()` 会返回 None，静默退化成无认证。
 fn validate_socks5_credential_pair(
@@ -1234,6 +1264,12 @@ impl Config {
                 check_duplicate_cidr_keys(
                     dst_map.keys(),
                     &format!("client_dst_ip_routes['{}']", client),
+                )?;
+            }
+            for (client, domain_map) in &self.client_domain_routes {
+                check_duplicate_domain_keys(
+                    domain_map.keys(),
+                    &format!("client_domain_routes['{}']", client),
                 )?;
             }
 
@@ -1831,6 +1867,53 @@ addr = "127.0.0.1:1080"
             err.contains("duplicate network in client_dst_ip_routes['192.168.1.0/24']"),
             "{err}"
         );
+    }
+
+    /// 内层域名键经 canonical 化后相同（大小写/尾点）会静默互相覆盖。
+    #[test]
+    fn duplicate_client_domain_route_key_after_normalization_is_rejected() {
+        let mut cfg = minimal_config();
+        let mut domains = HashMap::new();
+        domains.insert("Example.COM".to_string(), "default".to_string());
+        domains.insert("example.com.".to_string(), "default".to_string());
+        cfg.client_domain_routes
+            .insert("192.168.1.0/24".into(), domains);
+
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("duplicate domain in client_domain_routes['192.168.1.0/24']"),
+            "{err}"
+        );
+    }
+
+    /// 后缀键规范化后重复同样要拒绝。
+    #[test]
+    fn duplicate_domain_suffix_after_normalization_is_rejected() {
+        let mut cfg = minimal_config();
+        let mut domains = HashMap::new();
+        domains.insert(".Example.com".to_string(), "default".to_string());
+        domains.insert(".example.com.".to_string(), "default".to_string());
+        cfg.client_domain_routes
+            .insert("192.168.1.0/24".into(), domains);
+
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("duplicate domain in client_domain_routes['192.168.1.0/24']"),
+            "{err}"
+        );
+    }
+
+    /// 精确域名与同名的后缀模式语义不同，不算重复。
+    #[test]
+    fn exact_and_suffix_domain_patterns_are_distinct() {
+        let mut cfg = minimal_config();
+        let mut domains = HashMap::new();
+        domains.insert("example.com".to_string(), "default".to_string());
+        domains.insert(".example.com".to_string(), "default".to_string());
+        cfg.client_domain_routes
+            .insert("192.168.1.0/24".into(), domains);
+
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

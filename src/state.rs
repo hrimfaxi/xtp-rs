@@ -1008,8 +1008,9 @@ impl AppState {
                         exact.insert(exact_norm, group.clone());
                     }
                 }
-                // 按后缀长度降序，保证最长匹配优先
-                suffixes.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
+                // 按后缀长度降序，保证最长匹配优先；等长时按字典序，
+                // 避免顺序依赖 HashMap 迭代随机性。
+                suffixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
                 routes.insert(net, DomainRouteTable { exact, suffixes });
             }
             routes.finalize();
@@ -1684,6 +1685,46 @@ addr = "127.0.0.1:1080"
         assert_eq!(
             routes.lookup("2001:dead::1".parse::<IpAddr>().unwrap()),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn client_domain_route_suffixes_sorted_deterministically() {
+        let config: Config = toml::from_str(
+            r#"
+listen = "127.0.0.1:10810"
+
+[[upstream]]
+id = "u1"
+addr = "127.0.0.1:1080"
+
+[client_domain_routes."192.168.1.0/24"]
+".d.com" = "default"
+".b.com" = "default"
+".e.com" = "default"
+".a.com" = "default"
+".c.com" = "default"
+".long.example.com" = "default"
+"#,
+        )
+        .unwrap();
+        let state = AppState::build(config, String::new()).await.unwrap();
+        let table = state
+            .runtime
+            .client_domain_routes
+            .lookup("192.168.1.10".parse().unwrap())
+            .unwrap();
+        let suffixes: Vec<&str> = table.suffixes.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(
+            suffixes,
+            vec![
+                "long.example.com",
+                "a.com",
+                "b.com",
+                "c.com",
+                "d.com",
+                "e.com"
+            ]
         );
     }
 
