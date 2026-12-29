@@ -41,7 +41,12 @@ pub fn calc_throughput_score(total_bytes: u64, duration: Duration) -> Option<u32
 }
 
 pub(super) fn calc_quic_score(rtt_ms: f64, loss_rate: f64, mtu: u16) -> Option<u32> {
-    if !rtt_ms.is_finite() || rtt_ms < 0.0 || !loss_rate.is_finite() || loss_rate < 0.0 {
+    // 与 probe_quality 口径一致：丢包率必须落在 0.0..=1.0，非法上报直接丢弃。
+    if !rtt_ms.is_finite()
+        || rtt_ms < 0.0
+        || !loss_rate.is_finite()
+        || !(0.0..=1.0).contains(&loss_rate)
+    {
         return None;
     }
 

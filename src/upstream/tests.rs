@@ -49,6 +49,14 @@ fn quic_score_rejects_nan() {
 }
 
 #[test]
+fn quic_score_rejects_loss_rate_out_of_range() {
+    assert_eq!(calc_quic_score(10.0, 1.5, 1450), None);
+    assert_eq!(calc_quic_score(10.0, f64::INFINITY, 1450), None);
+    assert_eq!(calc_quic_score(10.0, -0.1, 1450), None);
+    assert!(calc_quic_score(10.0, 1.0, 1450).is_some());
+}
+
+#[test]
 fn quic_score_perfect() {
     let score = calc_quic_score(10.0, 0.0, 1450).unwrap();
     assert_eq!(score, 1000);
