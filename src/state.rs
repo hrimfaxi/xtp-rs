@@ -1398,6 +1398,11 @@ fn is_must_direct_local_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_must_direct_local_ipv6(ip: Ipv6Addr) -> bool {
+    // IPv4-mapped IPv6（::ffff:a.b.c.d）按内嵌的 IPv4 规则判定，
+    // 否则 ::ffff:127.0.0.1 等本地地址会被当成普通公网 IPv6 走代理。
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_must_direct_local_ipv4(v4);
+    }
     ip.is_loopback() || ip.is_unspecified() || ip.is_unicast_link_local()
 }
 
@@ -1517,6 +1522,20 @@ mod tests {
     fn local_ipv6_link_local() {
         let ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
         assert!(is_must_direct_local_ip(IpAddr::V6(ip)));
+    }
+
+    #[test]
+    fn local_ipv6_ipv4_mapped() {
+        let mapped_loopback = Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 0x0001);
+        let mapped_link_local = Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xa9fe, 0x0101);
+        let mapped_unspecified = Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0);
+        let mapped_broadcast = Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xffff, 0xffff);
+        let mapped_public = Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x0808, 0x0808);
+        assert!(is_must_direct_local_ip(IpAddr::V6(mapped_loopback)));
+        assert!(is_must_direct_local_ip(IpAddr::V6(mapped_link_local)));
+        assert!(is_must_direct_local_ip(IpAddr::V6(mapped_unspecified)));
+        assert!(is_must_direct_local_ip(IpAddr::V6(mapped_broadcast)));
+        assert!(!is_must_direct_local_ip(IpAddr::V6(mapped_public)));
     }
 
     #[test]
