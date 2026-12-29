@@ -600,7 +600,7 @@ impl UpstreamSet {
         }
 
         let pick_r = fastrand::u64(..total_weight);
-        let Some(idx) = draw_index_by_squared_score(&scores, pick_r) else {
+        let Some(idx) = draw_index_by_squared_score(&scores, total_weight, pick_r) else {
             let chosen = Arc::clone(&items[0]);
             debug!(
                 group = %group,
@@ -757,20 +757,24 @@ pub(super) fn squared_weight(score: u64) -> u64 {
 }
 
 pub(super) fn squared_weight_total(scores: &[u64]) -> u64 {
-    scores.iter().map(|s| squared_weight(*s)).sum()
+    scores
+        .iter()
+        .fold(0u64, |total, s| total.saturating_add(squared_weight(*s)))
 }
 
-/// 平方加权抽签：给定各候选的有效分与一个随机数，返回命中的下标。
+/// 平方加权抽签：给定各候选的有效分、饱和总权重与一个随机数，返回命中的下标。
+///
+/// `total` 由调用方预先算好传入，`rand` 落在 `[0, total)`；不再重算总权重，
+/// 避免溢出修复后还要对总量重复取模。
 ///
 /// 抽签单独成纯函数是为了能确定性地钉住"权重是平方、不是线性"这个口径：
 /// 统计测试只能验证大致比例，而线性权重（gain 3:1 时 75%）与平方权重（90%）
 /// 在宽区间里都会通过。
-pub(super) fn draw_index_by_squared_score(scores: &[u64], rand: u64) -> Option<usize> {
-    let total = squared_weight_total(scores);
+pub(super) fn draw_index_by_squared_score(scores: &[u64], total: u64, rand: u64) -> Option<usize> {
     if total == 0 {
         return None;
     }
-    let mut r = rand % total;
+    let mut r = rand;
     for (i, score) in scores.iter().enumerate() {
         let w = squared_weight(*score);
         if r < w {

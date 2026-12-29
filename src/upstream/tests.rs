@@ -767,17 +767,36 @@ fn draw_weights_are_squared_not_linear() {
     let scores = [75, 225];
     let total = squared_weight_total(&scores);
     assert_eq!(total, 56_250, "平方权重的总权重");
-    assert_eq!(draw_index_by_squared_score(&scores, 0), Some(0));
+    assert_eq!(draw_index_by_squared_score(&scores, total, 0), Some(0));
     assert_eq!(
-        draw_index_by_squared_score(&scores, 5_624),
+        draw_index_by_squared_score(&scores, total, 5_624),
         Some(0),
         "5624 < 5625：平方权重下仍在下标 0 的区间里"
     );
-    assert_eq!(draw_index_by_squared_score(&scores, 5_625), Some(1));
-    assert_eq!(draw_index_by_squared_score(&scores, total - 1), Some(1));
+    assert_eq!(draw_index_by_squared_score(&scores, total, 5_625), Some(1));
+    assert_eq!(
+        draw_index_by_squared_score(&scores, total, total - 1),
+        Some(1)
+    );
 
     // 分数全零：没有可加权项，交由调用方退化处理
-    assert_eq!(draw_index_by_squared_score(&[0, 0], 0), None);
+    assert_eq!(draw_index_by_squared_score(&[0, 0], 0, 0), None);
+}
+
+#[test]
+fn squared_weight_total_saturates_instead_of_overflowing() {
+    // 两条最高分候选的平方权重相加会溢 u64；饱和后不 panic、仍可抽签。
+    let scores = [4_000_000_000u64, 4_000_000_000u64];
+    let total = squared_weight_total(&scores);
+    assert_eq!(total, u64::MAX);
+    assert_eq!(draw_index_by_squared_score(&scores, total, 0), Some(0));
+    assert_eq!(
+        draw_index_by_squared_score(&scores, total, total - 1),
+        Some(1)
+    );
+
+    // 单个权重本身溢出也被饱和
+    assert_eq!(squared_weight_total(&[u64::MAX]), u64::MAX);
 }
 
 #[test]
