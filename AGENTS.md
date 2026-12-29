@@ -27,6 +27,7 @@ cargo test <test_name>
 | Feature | 作用 |
 |---------|------|
 | `geosite` | geosite.dat 域名路由（`geosite-rs` + `prost`） |
+| `geosite-regex` | 额外编译 geosite 的 Regex 规则（引入 `regex-automata`）；**默认不启用**，未开启时 Regex 规则跳过并按 tag 告警，避免低内存路由器体积/启动开销过大 |
 | `http-in` | `socks5_listen` 的混合 HTTP 代理侧（CONNECT + 明文 `http://` 转发）；关掉后该端口只认 SOCKS5，非 `0x05` 首字节直接拒绝 |
 | `sniff-tls` | 从 TLS ClientHello 提取 SNI |
 | `sniff-http` | 从 HTTP 请求头提取 Host |
@@ -34,7 +35,7 @@ cargo test <test_name>
 | `sniff-tls-common` | TLS 公共代码，被 `sniff-quic` 和 `sniff-tls` 自动启用 |
 | `mimalloc` | 使用 mimalloc 分配器（低内存场景可选优化，默认使用系统 allocator） |
 
-默认启用全部 sniff + geosite + http-in + mimalloc。可禁用单个 sniff feature 以减小二进制体积。
+默认启用全部 sniff + geosite + http-in + mimalloc（不含 `geosite-regex`）。可禁用单个 sniff feature 以减小二进制体积。
 
 ## 架构
 

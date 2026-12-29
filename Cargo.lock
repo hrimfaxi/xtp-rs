@@ -1145,6 +1145,7 @@ dependencies = [
  "nix",
  "portable-atomic",
  "prost",
+ "regex-automata",
  "serde",
  "serde_json",
  "sha2",

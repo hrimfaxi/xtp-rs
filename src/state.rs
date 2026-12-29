@@ -18,6 +18,8 @@ use tracing::{debug, error, info, trace, warn};
 use crate::geosite::{GeoSite, GeoSiteList};
 #[cfg(feature = "geosite")]
 use prost::Message;
+#[cfg(feature = "geosite-regex")]
+use regex_automata::meta::Regex;
 
 use crate::cli::{Config, PortForwardProto, ProxyMode, parse_listen_addr};
 use crate::sniff::udp::UdpSnifferEngine;
@@ -225,6 +227,8 @@ struct CompiledGeositeTag {
     exact: HashSet<String>,
     suffixes: HashSet<String>,
     plain: Vec<String>,
+    #[cfg(feature = "geosite-regex")]
+    regexes: Vec<Regex>,
 }
 
 #[cfg(feature = "geosite")]
@@ -362,24 +366,70 @@ fn compile_geosite(index: &GeositeIndex) -> CompiledGeosite {
             let mut exact = HashSet::new();
             let mut suffixes = HashSet::new();
             let mut plain = Vec::new();
+            #[cfg(feature = "geosite-regex")]
+            let mut regexes = Vec::new();
+            #[cfg(not(feature = "geosite-regex"))]
+            let mut skipped_regex = 0usize;
 
             for rule in rules {
-                let value = canonical_domain(&rule.value);
-                if value.is_empty() {
-                    continue;
-                }
                 match GeositeDomainType::from(rule.r#type) {
                     GeositeDomainType::Full => {
-                        exact.insert(value);
+                        let value = canonical_domain(&rule.value);
+                        if !value.is_empty() {
+                            exact.insert(value);
+                        }
                     }
                     GeositeDomainType::Domain => {
-                        suffixes.insert(value);
+                        let value = canonical_domain(&rule.value);
+                        if !value.is_empty() {
+                            suffixes.insert(value);
+                        }
                     }
                     GeositeDomainType::Plain => {
-                        plain.push(value);
+                        let value = canonical_domain(&rule.value);
+                        if !value.is_empty() {
+                            plain.push(value);
+                        }
                     }
-                    _ => {} // Regex / Unknown 忽略
+                    GeositeDomainType::Regex => {
+                        // 正则语法对大小写/前导点敏感（如 \S 变成 \s、.+ 被
+                        // 去掉前导点变非法），不能走 canonical_domain。
+                        if rule.value.is_empty() {
+                            continue;
+                        }
+                        #[cfg(feature = "geosite-regex")]
+                        match Regex::new(&rule.value) {
+                            Ok(re) => regexes.push(re),
+                            Err(e) => warn!(
+                                tag = %tag,
+                                pattern = %rule.value,
+                                error = %e,
+                                "invalid geosite regex rule, skipping"
+                            ),
+                        }
+                        #[cfg(not(feature = "geosite-regex"))]
+                        {
+                            skipped_regex += 1;
+                        }
+                    }
+                    GeositeDomainType::Unknown(ty) => {
+                        warn!(
+                            tag = %tag,
+                            rule_type = ty,
+                            value = %rule.value,
+                            "unknown geosite rule type, skipping"
+                        );
+                    }
                 }
+            }
+
+            #[cfg(not(feature = "geosite-regex"))]
+            if skipped_regex > 0 {
+                warn!(
+                    tag = %tag,
+                    count = skipped_regex,
+                    "geosite regex rules skipped: rebuild with `geosite-regex` feature to enable"
+                );
             }
 
             (
@@ -388,6 +438,8 @@ fn compile_geosite(index: &GeositeIndex) -> CompiledGeosite {
                     exact,
                     suffixes,
                     plain,
+                    #[cfg(feature = "geosite-regex")]
+                    regexes,
                 },
             )
         })
@@ -417,6 +469,13 @@ fn compiled_geosite_contains(compiled: &CompiledGeosite, tag: &str, domain: &str
 
     for plain in &ct.plain {
         if domain.contains(plain) {
+            return true;
+        }
+    }
+
+    #[cfg(feature = "geosite-regex")]
+    for re in &ct.regexes {
+        if re.is_match(&domain) {
             return true;
         }
     }
@@ -2618,17 +2677,60 @@ addr = "127.0.0.1:1080"
             "gfw",
             "x.token.example"
         ));
-        assert!(!compiled_geosite_contains(
-            &compiled,
-            "gfw",
-            "regex.example"
-        ));
+        #[cfg(feature = "geosite-regex")]
+        assert!(compiled_geosite_contains(&compiled, "gfw", "regex.example"));
+        #[cfg(not(feature = "geosite-regex"))]
+        assert!(
+            !compiled_geosite_contains(&compiled, "gfw", "regex.example"),
+            "未启用 geosite-regex feature 时正则规则应跳过"
+        );
+        assert!(
+            !compiled_geosite_contains(&compiled, "gfw", "unknown.example.com"),
+            "未知规则类型仍应被忽略"
+        );
 
         // 没配置的 tag 不命中
         assert!(!compiled_geosite_contains(
             &compiled,
             "cn",
             "full.example.com"
+        ));
+    }
+
+    /// 正则规则必须按原样编译：不能把 `.+\.awsdns...` 的前导点裁掉，
+    /// 也不能把 `\S` 小写成 `\s`；非法正则跳过而不影响同 tag 其他规则。
+    #[cfg(feature = "geosite-regex")]
+    #[test]
+    fn compiled_geosite_regex_rules_keep_pattern_syntax() {
+        let mut index: GeositeIndex = HashMap::new();
+        index.insert(
+            "cat".to_string(),
+            vec![
+                geosite_rule(1, r".+\.awsdns-[0-9][0-9]\.(co\.uk|com|net|org)$"),
+                geosite_rule(1, r"^r\S+\.node\.example$"),
+                geosite_rule(1, "("),
+                geosite_rule(3, "exact.example"),
+            ],
+        );
+        let compiled = compile_geosite(&index);
+        assert!(
+            compiled_geosite_contains(&compiled, "cat", "foo.awsdns-42.com"),
+            "前导 .+ 不能被 canonical_domain 裁掉"
+        );
+        assert!(
+            compiled_geosite_contains(&compiled, "cat", "rabc.node.example"),
+            "\\S 不能被小写成 \\s"
+        );
+        assert!(!compiled_geosite_contains(
+            &compiled,
+            "cat",
+            "rabc node.example"
+        ));
+        assert!(compiled_geosite_contains(&compiled, "cat", "exact.example"));
+        assert!(!compiled_geosite_contains(
+            &compiled,
+            "cat",
+            "other.example"
         ));
     }
 
