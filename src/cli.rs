@@ -25,7 +25,7 @@ pub struct Cli {
     pub check: bool,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, Copy)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum PortForwardProto {
     /// 转发 TCP
@@ -1049,6 +1049,39 @@ fn is_ipv4_mapped_v6(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
 }
 
+fn port_forward_proto_overlaps(a: PortForwardProto, b: PortForwardProto) -> bool {
+    matches!(
+        (a, b),
+        (PortForwardProto::Both, _)
+            | (_, PortForwardProto::Both)
+            | (PortForwardProto::Tcp, PortForwardProto::Tcp)
+            | (PortForwardProto::Udp, PortForwardProto::Udp)
+    )
+}
+
+fn port_forward_proto_name(proto: PortForwardProto) -> &'static str {
+    match proto {
+        PortForwardProto::Tcp => "tcp",
+        PortForwardProto::Udp => "udp",
+        PortForwardProto::Both => "both",
+    }
+}
+
+/// 两个 port_forward 绑定在同一端口下是否必然争抢同一协议栈监听。
+///
+/// 只判同族内的相同地址或通配覆盖；跨族（IPv4 与 IPv6）依赖宿主
+/// `net.ipv6.bindv6only` 默认值，交由实际 `bind()` 判定（与 tproxy 校验口径一致）。
+fn port_forward_bind_conflict(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() != b.port() {
+        return false;
+    }
+    match (a.ip(), b.ip()) {
+        (IpAddr::V4(a4), IpAddr::V4(b4)) => a4 == b4 || a4.is_unspecified() || b4.is_unspecified(),
+        (IpAddr::V6(a6), IpAddr::V6(b6)) => a6 == b6 || a6.is_unspecified() || b6.is_unspecified(),
+        _ => false,
+    }
+}
+
 /// 静态判断 tproxy 监听地址与 port_forward 绑定地址在同端口下是否必然重叠。
 ///
 /// 不探测宿主 `net.ipv6.bindv6only`：只拦截不依赖内核双栈默认值的确定性冲突：
@@ -1326,7 +1359,8 @@ impl Config {
             );
         }
 
-        let mut pf_binds = Vec::with_capacity(self.port_forward.len());
+        let mut pf_binds: Vec<(SocketAddr, PortForwardProto)> =
+            Vec::with_capacity(self.port_forward.len());
         for pf in &self.port_forward {
             let bind: SocketAddr = pf
                 .bind
@@ -1344,7 +1378,22 @@ impl Config {
                     self.listen
                 );
             }
-            pf_binds.push(bind);
+            for (prev_bind, prev_proto) in &pf_binds {
+                if port_forward_proto_overlaps(*prev_proto, pf.network)
+                    && port_forward_bind_conflict(*prev_bind, bind)
+                {
+                    bail!(
+                        "port-forward bind {} ({}) conflicts with port-forward bind {} ({}); \
+                         both would listen on the same port with overlapping address/protocol, \
+                         traffic would be split unpredictably between sockets",
+                        prev_bind,
+                        port_forward_proto_name(*prev_proto),
+                        bind,
+                        port_forward_proto_name(pf.network)
+                    );
+                }
+            }
+            pf_binds.push((bind, pf.network));
         }
 
         // socks5 入站是普通监听 socket（不带 IP_TRANSPARENT），与 tproxy / port_forward
@@ -1365,7 +1414,7 @@ impl Config {
                     self.listen
                 );
             }
-            for bind in &pf_binds {
+            for (bind, _) in &pf_binds {
                 if bind.port() == socks5_port && listen_and_bind_conflict(socks5_ip, bind.ip()) {
                     bail!(
                         "socks5_listen {} conflicts with port-forward bind {}",
@@ -2669,6 +2718,114 @@ addr = "127.0.0.1:1080"
         let mut bad_socks5_ip = minimal_config();
         bad_socks5_ip.force_socks5_ips = vec!["10.0.0.0/99".into()];
         assert!(bad_socks5_ip.validate().is_err());
+    }
+
+    #[test]
+    fn duplicate_port_forward_bind_is_rejected() {
+        let mut cfg = minimal_config();
+        for (bind, network) in [
+            ("127.0.0.1:5353", PortForwardProto::Tcp),
+            ("127.0.0.1:5353", PortForwardProto::Both),
+        ] {
+            cfg.port_forward.push(PortForward {
+                name: None,
+                bind: bind.into(),
+                remote: "8.8.8.8:53".into(),
+                network,
+            });
+        }
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("conflicts with port-forward bind"), "{err}");
+    }
+
+    #[test]
+    fn port_forward_wildcard_overlap_is_rejected() {
+        for (a, b, net_a, net_b) in [
+            (
+                "0.0.0.0:5353",
+                "127.0.0.1:5353",
+                PortForwardProto::Tcp,
+                PortForwardProto::Tcp,
+            ),
+            (
+                "127.0.0.1:5353",
+                "0.0.0.0:5353",
+                PortForwardProto::Udp,
+                PortForwardProto::Both,
+            ),
+            (
+                "[::]:5353",
+                "[::1]:5353",
+                PortForwardProto::Udp,
+                PortForwardProto::Udp,
+            ),
+        ] {
+            let mut cfg = minimal_config();
+            cfg.port_forward.push(PortForward {
+                name: None,
+                bind: a.into(),
+                remote: "8.8.8.8:53".into(),
+                network: net_a,
+            });
+            cfg.port_forward.push(PortForward {
+                name: None,
+                bind: b.into(),
+                remote: "1.1.1.1:53".into(),
+                network: net_b,
+            });
+            assert!(
+                cfg.validate().is_err(),
+                "{a} ({net_a:?}) 与 {b} ({net_b:?}) 同端口同族重叠，应被拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn port_forward_distinct_protocol_or_address_is_accepted() {
+        for (a, b, net_a, net_b) in [
+            (
+                "127.0.0.1:5353",
+                "127.0.0.1:5353",
+                PortForwardProto::Tcp,
+                PortForwardProto::Udp,
+            ),
+            (
+                "127.0.0.1:5353",
+                "127.0.0.1:5354",
+                PortForwardProto::Tcp,
+                PortForwardProto::Tcp,
+            ),
+            (
+                "127.0.0.1:5353",
+                "192.168.1.1:5353",
+                PortForwardProto::Tcp,
+                PortForwardProto::Tcp,
+            ),
+            (
+                "127.0.0.1:5353",
+                "[::1]:5353",
+                PortForwardProto::Tcp,
+                PortForwardProto::Tcp,
+            ),
+        ] {
+            let mut cfg = minimal_config();
+            cfg.port_forward.push(PortForward {
+                name: None,
+                bind: a.into(),
+                remote: "8.8.8.8:53".into(),
+                network: net_a,
+            });
+            cfg.port_forward.push(PortForward {
+                name: None,
+                bind: b.into(),
+                remote: "1.1.1.1:53".into(),
+                network: net_b,
+            });
+            assert!(
+                cfg.validate().is_ok(),
+                "{a} ({net_a:?}) 与 {b} ({net_b:?}) 协议或地址不冲突，应允许"
+            );
+        }
     }
 
     #[test]
