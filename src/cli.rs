@@ -329,9 +329,10 @@ pub struct Config {
     #[serde(default = "default_udp_sniff_max_total_bytes")]
     /// 全局 pending 缓存字节预算（字节），默认 8 MiB。
     ///
-    /// 条数上限 4096 × 每会话 64KB 理论可达 256MB；此预算把常驻缓存硬顶在
-    /// 配置值以内，防止局域网大 UDP 包把低内存路由器撑爆。超预算时按
-    /// deadline 批量淘汰最老 pending 到 75% 水位（与条数溢出同一策略，不 flush）。
+    /// 条数上限 4096 × 每会话 64KB 理论可达 256MB；此预算把常驻缓存限制在
+    /// 配置值附近（并发首包最多超出 worker 数 × 单包上限），防止局域网大 UDP
+    /// 包把低内存路由器撑爆。超预算时按 deadline 批量淘汰最老 pending 到 75%
+    /// 水位（与条数溢出同一策略，不 flush）。
     /// 下限 64 KiB（单会话缓存上限），防止配成过小导致嗅探完全不可用。
     pub udp_sniff_max_total_bytes: usize,
 

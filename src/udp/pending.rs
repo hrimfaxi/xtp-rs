@@ -670,6 +670,12 @@ pub(crate) async fn reap_pending_udp_sniff(
     enforce_pending_udp_sniff_capacity(pending_sniff);
 }
 
+/// 字节预算淘汰水位（75%）：先除后乘，避免 `max_total_bytes` 接近
+/// `usize::MAX` 时乘法溢出（debug panic / release 回绕成错误阈值）。
+fn byte_budget_watermark(max_total_bytes: usize) -> usize {
+    max_total_bytes / 4 * 3
+}
+
 /// 字节预算淘汰：新包尚未入表，按「已有字节 + `incoming_bytes`」判断。
 /// 超 `max_total_bytes` 时按 deadline 批量降到 75% 水位，
 /// 直到降到水位且新包放得下为止。单飞：并发撞墙时只有一个 task 扫表。
@@ -704,7 +710,7 @@ pub(crate) fn enforce_pending_udp_sniff_byte_budget(
     }
     let _guard = Reset(&pending_sniff.evicting);
 
-    let target = max_total_bytes * 3 / 4;
+    let target = byte_budget_watermark(max_total_bytes);
 
     let mut by_deadline: Vec<(Instant, UdpSessionKey)> = pending_sniff
         .iter()
@@ -1239,6 +1245,13 @@ addr = "127.0.0.1:1"
         assert!(pending_sniff.is_empty(), "跳过嗅探时不应创建 pending");
 
         state.runtime.udp.shutdown(Duration::from_secs(1)).await;
+    }
+
+    /// 回归：水位计算不得在极大预算下溢出。
+    #[test]
+    fn byte_budget_watermark_no_overflow() {
+        assert_eq!(byte_budget_watermark(1024 * 1024), 768 * 1024);
+        assert_eq!(byte_budget_watermark(usize::MAX), usize::MAX / 4 * 3);
     }
 
     /// 全局字节预算：超限时按 deadline 批量降到 75% 水位。
