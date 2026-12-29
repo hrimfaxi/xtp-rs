@@ -10,6 +10,7 @@ pub use select::{DEFAULT_STRATEGY_KEY, UpstreamSet, UpstreamStrategy};
 
 use portable_atomic::AtomicU64;
 use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -91,11 +92,21 @@ const REGISTRY_PRUNE_EVERY: u32 = 256;
 /// 放在 registry 里以 Arc 共享，采样快照可以在锁外无锁回写，不必再抢 registry 的锁。
 #[derive(Debug)]
 struct FdSample {
-    fd: std::os::fd::RawFd,
+    /// 采样专用 fd：`track()` 用 `F_DUPFD_CLOEXEC` 复制一份，原连接关闭后该
+    /// 编号不会被新连接复用；`ConnToken` drop 时置 None 立即关闭。
+    /// 采样时锁住再读，避免与 token drop 的关闭竞态。
+    fd: std::sync::Mutex<Option<OwnedFd>>,
     last_recv: AtomicU64,
     /// 上次读到的累计已发送（已被对端 ACK）字节。只用来判断"有没有请求发出去"，
     /// 不参与速率计算：这个 socket 的上行是 loopback，量不出远端上行带宽。
     last_acked: AtomicU64,
+}
+
+impl FdSample {
+    fn close_fd(&self) {
+        let mut guard = self.fd.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
 }
 
 /// 一条被追踪连接的凭据。持有期间该 upstream 的活跃连接数计入这一条，
@@ -104,10 +115,15 @@ pub struct ConnToken {
     up: Arc<Upstream>,
     /// 保住 registry 中对应 `Weak` 的存活期，采样任务据此判断连接是否还在。
     _alive: Arc<()>,
+    /// 采样 fd 的所有者：drop 时关闭 dup fd，避免连接结束后采样 fd 残留。
+    sample: Arc<FdSample>,
 }
 
 impl Drop for ConnToken {
     fn drop(&mut self) {
+        // 原连接即将/已经关闭：立刻释放 dup fd，且锁住采样互斥体保证
+        // 正在进行的 getsockopt 完成后再关，不会读到被复用的 fd。
+        self.sample.close_fd();
         self.up.active_conns.fetch_sub(1, Ordering::Relaxed);
         let dead = self.up.dead_since_prune.fetch_add(1, Ordering::Relaxed) + 1;
         if dead >= REGISTRY_PRUNE_EVERY {
@@ -278,22 +294,32 @@ impl Upstream {
         // 短请求的连接往往在被采到之前就把请求发完并收到响应，"发了请求但没回包"
         // 的最典型形态正好落在这一窗口里，等第一次采样才建基线会让它们永远看不到
         // 上行字节，黑洞检测形同虚设。
-        let (base_recv, base_acked) = match get_tcp_info_ext_raw(fd) {
+        // 复制一份专用 fd 并持有到 ConnToken drop：采样快照在 registry 锁外
+        // 跑 getsockopt 时，即使原连接已关闭、原 fd 编号被新连接复用，这里读到的
+        // 仍是原 socket（不会把别的连接的 TCP_INFO 算到本 upstream 头上）。
+        // dup 失败（fd 耗尽）就放弃该连接的采样，不影响连接本身。
+        let sample_fd = match unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) } {
+            dup if dup >= 0 => Some(unsafe { OwnedFd::from_raw_fd(dup) }),
+            _ => None,
+        };
+        let (base_recv, base_acked) = match sample_fd
+            .as_ref()
+            .and_then(|f| get_tcp_info_ext_raw(f.as_raw_fd()))
+        {
             Some(info) => (info.tcpi_bytes_received, info.tcpi_bytes_acked),
             None => (UNINIT_BYTES, UNINIT_BYTES),
         };
-        self.lock_registry().push((
-            weak,
-            Arc::new(FdSample {
-                fd,
-                last_recv: AtomicU64::new(base_recv),
-                last_acked: AtomicU64::new(base_acked),
-            }),
-        ));
+        let sample = Arc::new(FdSample {
+            fd: std::sync::Mutex::new(sample_fd),
+            last_recv: AtomicU64::new(base_recv),
+            last_acked: AtomicU64::new(base_acked),
+        });
+        self.lock_registry().push((weak, Arc::clone(&sample)));
         self.active_conns.fetch_add(1, Ordering::Relaxed);
         ConnToken {
             up: Arc::clone(self),
             _alive: alive,
+            sample,
         }
     }
 
@@ -333,7 +359,13 @@ impl Upstream {
             let mut sent_any = false;
             let mut recv_any = false;
             for (_token, sample) in &entries {
-                let Some(info) = get_tcp_info_ext_raw(sample.fd) else {
+                // 持锁读取采样 fd：token drop 也会拿同一把锁关 fd，
+                // 因此这里拿到的 fd 在 getsockopt 完成前不会被关闭/复用。
+                let fd_guard = sample.fd.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(ref sample_fd) = *fd_guard else {
+                    continue;
+                };
+                let Some(info) = get_tcp_info_ext_raw(sample_fd.as_raw_fd()) else {
                     continue;
                 };
                 alive += 1;

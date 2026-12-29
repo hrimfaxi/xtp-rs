@@ -257,6 +257,55 @@ fn sample_window_detects_requests_without_replies() {
     );
 }
 
+/// 采样用 fd 必须是 dup 出来的独立描述符：原连接关闭后，即使原 fd 编号被
+/// 新连接复用，采样仍读原 socket；token drop 时立即关闭 dup，不泄漏 fd。
+#[test]
+fn track_holds_duplicate_fd_until_token_drop() {
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    if skip_without_tcp_info(client.as_raw_fd()) {
+        return;
+    }
+
+    let original_fd = client.as_raw_fd();
+    let up = make_upstream("dup-fd");
+    let token = up.track(original_fd);
+    let sample = Arc::clone(&up.lock_registry()[0].1);
+    let dup_fd = {
+        let guard = sample.fd.lock().unwrap();
+        let fd = guard
+            .as_ref()
+            .expect("track 应成功 dup 采样 fd")
+            .as_raw_fd();
+        assert_ne!(fd, original_fd, "采样 fd 必须是独立编号");
+        fd
+    };
+
+    // 原连接先关：dup 仍引用原 socket，TCP_INFO 仍可读
+    drop(client);
+    drop(server);
+    assert!(
+        get_tcp_info_ext_raw(dup_fd).is_some(),
+        "原 fd 关闭后 dup fd 应继续指向原 socket"
+    );
+
+    // token drop 关闭 dup fd，避免 fd 泄漏
+    drop(token);
+    assert!(
+        sample.fd.lock().unwrap().is_none(),
+        "ConnToken drop 应释放采样 fd"
+    );
+    assert!(
+        get_tcp_info_ext_raw(dup_fd).is_none(),
+        "dup fd 关闭后不应再可读"
+    );
+}
+
 /// 窗口内只要有一条连接采样失败或尚无基线，也只该跳过那一条，不能放弃整个
 /// 窗口：否则一条异常 fd 就能让所有连接的标记与评分都不更新（而且前面几条
 /// 的计数已经被 swap 推进，增量永久丢失）。
@@ -281,7 +330,7 @@ fn sample_window_skips_unsampleable_connection_without_aborting() {
     up.lock_registry().push((
         Arc::downgrade(&alive),
         Arc::new(FdSample {
-            fd: -1,
+            fd: std::sync::Mutex::new(None),
             last_recv: AtomicU64::new(UNINIT_BYTES),
             last_acked: AtomicU64::new(UNINIT_BYTES),
         }),
@@ -1794,7 +1843,7 @@ fn fd_sample_first_read_only_establishes_baseline() {
     // 新连接第一次采样时可能一个字节都没收到，0 必须是合法基线，
     // 不能被当成"未初始化"而把后续突发永久跳过。
     let sample = FdSample {
-        fd: -1,
+        fd: std::sync::Mutex::new(None),
         last_recv: AtomicU64::new(UNINIT_BYTES),
         last_acked: AtomicU64::new(UNINIT_BYTES),
     };
