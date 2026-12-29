@@ -207,7 +207,7 @@ XTP_TCP_PORTS="80 443" XTP_BYPASS_CHNROUTE=1 /usr/libexec/xtp-rs/setup-xtp-rs.sh
 启动流程要点：
 
 1. 先用 `xtp-rs --check -c /etc/xtp-rs/config.toml` 校验配置，失败则中止，避免带错配置反复 respawn；
-2. `procd` 拉起主进程，配置 `respawn 3600 5 0`（1 小时内最多重启 5 次）与 `nofile=1048576`；
+2. `procd` 拉起主进程，配置 `respawn 3600 5 0`（阈值窗口 3600 秒、重试间隔 5 秒、重试上限 0 = 不限；与 systemd 的 `StartLimitBurst=5` 不等价）与 `nofile=1048576`；
 3. 若存在 `/sbin/ujail` 与 `/etc/capabilities/xtp-rs.json`，以 `nobody` 用户 + 只读 jail + capabilities 运行；
 4. 最后调用 `setup-xtp-rs.sh` 写入透明代理规则；
 5. 生成 `/etc/hotplug.d/iface/99-xtp-rs`（`stop` 时删除），接口 `ifup` 时调 `restore-rules.sh` 补回策略路由。
