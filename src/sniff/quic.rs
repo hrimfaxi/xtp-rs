@@ -458,7 +458,8 @@ fn quic_parse_one_initial_packet(
 
     off = token_end;
 
-    let protected_len = quic_read_varint(datagram, &mut off)? as usize;
+    let protected_len = usize::try_from(quic_read_varint(datagram, &mut off)?)
+        .map_err(|_| UdpSniffError::TooLarge)?;
 
     if protected_len == 0 {
         return Err(UdpSniffError::ProtocolNotMatched);
@@ -790,6 +791,37 @@ mod tests {
             packet[pn_offset + i] ^= mask[1 + i];
         }
         packet
+    }
+
+    #[test]
+    fn sniff_quic_protected_len_overflow_rejected() {
+        // 手工拼一个最小 Initial 前缀：v1、空 DCID/SCID/token，
+        // protected_len 用 8 字节 varint 写成 2^32 + 1。
+        let mut pkt = vec![0xc0, 0, 0, 0, 1, 0, 0, 0];
+        let protected_len = 0x1_0000_0001u64;
+        // QUIC 8 字节 varint：首字节高 2 位是长度标签 0b11，剩余 62 位承载值。
+        // 直接 OR 成 8 字节整体写出；先 push 标签再写 8 字节会变成 9 字节。
+        pkt.extend_from_slice(&(protected_len | (0b11u64 << 62)).to_be_bytes());
+        pkt.extend_from_slice(&[0u8; 32]);
+
+        // 先在 64 位宿主上也验证编码本身，避免 9 字节写法在 64 位分支被
+        // InsufficientPrefix 掩盖（只有 32 位目标才会暴露）。
+        let mut off = 8;
+        assert_eq!(
+            quic_read_varint(&pkt, &mut off).unwrap(),
+            0x1_0000_0001,
+            "protected_len 必须按 8 字节 varint 正确编码"
+        );
+
+        let mut crypto = QuicCryptoReassembly::new();
+        let err = quic_parse_one_initial_packet(&pkt, 0, &mut crypto).unwrap_err();
+        if cfg!(target_pointer_width = "32") {
+            // 32 位：2^32 + 1 放不进 usize，必须拒绝而不是截断成 1。
+            assert_eq!(err, UdpSniffError::TooLarge);
+        } else {
+            // 64 位：能表示但超出报文长度。
+            assert_eq!(err, UdpSniffError::InsufficientPrefix);
+        }
     }
 
     #[test]
