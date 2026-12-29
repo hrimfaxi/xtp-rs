@@ -2253,6 +2253,103 @@ fn penalize_does_not_make_stale_quality_fresh() {
     );
 }
 
+/// 回归：相对评分快照收集之后、写回之前若发生惩罚，旧快照不得把默认分写回。
+#[test]
+fn rescore_discards_writeback_after_penalty_mid_round() {
+    let now = now_secs();
+    let up = Upstream::new(
+        "u",
+        "127.0.0.1:1".parse().unwrap(),
+        vec!["g".to_string()],
+        1.0,
+    );
+    store_f64(&up.throughput_rate_mibs, 10.0);
+    up.throughput_updated_secs.store(now, Ordering::Relaxed);
+    up.set_probe_quality(0.9, Some("uplink"));
+    up.set_probe_quality(0.9, Some("downlink"));
+
+    let ups = [Arc::clone(&up)];
+    let snaps = collect_rescore_snaps(&ups, now, 180);
+    up.penalize_at(mono_ms());
+
+    let mut rate_ema = HashMap::new();
+    let mut up_ema = HashMap::new();
+    let mut down_ema = HashMap::new();
+    apply_rescore_snaps(&snaps, now, &mut rate_ema, &mut up_ema, &mut down_ema);
+
+    assert_eq!(
+        up.tcp_score_raw(),
+        DEFAULT_SCORE,
+        "惩罚后旧快照不得写回 tcp 分"
+    );
+    assert_eq!(
+        up.quic_uplink_score_raw(),
+        DEFAULT_SCORE,
+        "惩罚后旧快照不得写回上行探针分"
+    );
+    assert_eq!(
+        up.quic_downlink_score_raw(),
+        DEFAULT_SCORE,
+        "惩罚后旧快照不得写回下行探针分"
+    );
+    assert_eq!(
+        up.throughput_updated_secs.load(Ordering::Relaxed),
+        0,
+        "惩罚清掉的新鲜度时间戳不得被旧快照恢复"
+    );
+    assert!(rate_ema.is_empty(), "已被惩罚的旧快照不应参与组 max EMA");
+}
+
+/// 回归：采样窗口期间发生惩罚时，预占的旧代数写回必须被丢弃；新代数的
+/// 写回正常生效。
+#[test]
+fn sample_writeback_discarded_after_penalty_mid_window() {
+    let now = now_secs();
+    let up = Upstream::new(
+        "u",
+        "127.0.0.1:1".parse().unwrap(),
+        vec!["g".to_string()],
+        1.0,
+    );
+    let stale_epoch = up.score_epoch.load(Ordering::Acquire);
+    up.penalize_at(mono_ms());
+    assert_ne!(
+        up.score_epoch.load(Ordering::Acquire),
+        stale_epoch,
+        "惩罚必须递增分数代数"
+    );
+
+    up.commit_sample_metrics(stale_epoch, false, now, 2, 50.0, 1024 * 1024, 1, 1, "1.00");
+    assert_eq!(
+        up.tcp_score_raw(),
+        DEFAULT_SCORE,
+        "旧代数的 tcp 写回应被丢弃"
+    );
+    assert_eq!(
+        up.throughput_updated_secs.load(Ordering::Relaxed),
+        0,
+        "旧代数的速率时间戳写回应被丢弃"
+    );
+
+    let current_epoch = up.score_epoch.load(Ordering::Acquire);
+    up.commit_sample_metrics(
+        current_epoch,
+        false,
+        now + 1,
+        2,
+        50.0,
+        1024 * 1024,
+        1,
+        1,
+        "1.00",
+    );
+    assert!(
+        up.tcp_score_raw() > DEFAULT_SCORE,
+        "当前代数的采样写回应正常生效"
+    );
+    assert_eq!(up.throughput_updated_secs.load(Ordering::Relaxed), now + 1);
+}
+
 /// 惩罚必须使故障前的新鲜速率与探针质量失效，避免相对评分在 2 秒后立刻把分数拉回高位；
 /// 同时不得清空 `no_reply_since_secs`，以免削弱黑洞衰减惩罚。
 #[test]

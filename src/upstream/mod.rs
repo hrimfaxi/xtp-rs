@@ -148,6 +148,11 @@ pub struct Upstream {
     pub ipv6_capable: bool,
 
     registry: std::sync::Mutex<Vec<(Weak<()>, Arc<FdSample>)>>,
+    /// 分数/样本写回与惩罚重置的串行锁：只包短临界区（无 IO/syscall）。
+    score_lock: std::sync::Mutex<()>,
+    /// 惩罚代数：每次 reset_scores 在锁内完成后递增；采样/相对评分快照
+    /// 携带旧代数，写回前在锁内比对，不一致即丢弃。
+    score_epoch: AtomicU64,
 
     tcp_score: AtomicU32,
     tcp_score_initialized: AtomicBool,
@@ -232,6 +237,8 @@ impl Upstream {
             id: id.into(),
             alias,
             registry: std::sync::Mutex::new(Vec::new()),
+            score_lock: std::sync::Mutex::new(()),
+            score_epoch: AtomicU64::new(0),
             addr,
             groups,
             gain,
@@ -284,6 +291,10 @@ impl Upstream {
         self.registry.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn lock_score(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.score_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// 登记一条连接：active_conns 加一，并把 fd 交给采样任务。
     /// 返回的 token 必须持有到连接结束，drop 时自动减一。
     #[must_use = "丢弃 token 会立刻把连接记为已结束，least_conn 会低估负载"]
@@ -329,6 +340,9 @@ impl Upstream {
     /// 独立成同步方法，一是让 2s 的定时循环只剩调度，二是这条路径（登记连接 →
     /// 发出请求 → 迟迟没有回包 → 跑一轮窗口）能直接被单测覆盖。
     fn sample_window(self: &Arc<Self>, relative_mode: bool) {
+        // 采样开始时的惩罚代数：若窗口期间发生 punish/reset_scores，
+        // 本次基于旧样本的速率/分数写回必须丢弃。
+        let score_epoch = self.score_epoch.load(Ordering::Acquire);
         // 1. 锁内：清理失效条目并收集快照
         let entries: Vec<_> = {
             let mut reg = self.lock_registry();
@@ -440,8 +454,44 @@ impl Upstream {
         let mib_per_sec = byte_weighted_mib_per_sec(sum_d, sum_sq, delta_secs);
         // 绝对模式用的"代表性连接本窗口字节数"，单连接时等于该连接自身总量
         let weighted_bytes = (sum_sq / sum_d).min(u64::MAX as u128) as u64;
-        let speed_mbps = mib_per_sec * MIB_TO_MBPS;
         let delta_mib = format!("{:.2}", sum_d as f64 / 1024.0 / 1024.0);
+        self.commit_sample_metrics(
+            score_epoch,
+            relative_mode,
+            now,
+            delta_secs,
+            mib_per_sec,
+            weighted_bytes,
+            alive,
+            active,
+            &delta_mib,
+        );
+    }
+
+    /// 在分数锁内提交本轮采样结果。检查惩罚代数：窗口期间若被 penalize
+    /// （reset_scores）过，旧样本不得把默认分/清零的时间戳覆盖回去。
+    #[allow(clippy::too_many_arguments)]
+    fn commit_sample_metrics(
+        &self,
+        score_epoch: u64,
+        relative_mode: bool,
+        now: u64,
+        delta_secs: u64,
+        mib_per_sec: f64,
+        weighted_bytes: u64,
+        alive: usize,
+        active: usize,
+        delta_mib: &str,
+    ) {
+        let _guard = self.lock_score();
+        if self.score_epoch.load(Ordering::Acquire) != score_epoch {
+            debug!(
+                id = %self.id,
+                alias = %self.alias_label(),
+                "skip sample writeback: upstream was penalized mid-window"
+            );
+            return;
+        }
 
         // 实测速率与评分口径无关：两种模式都记录 EMA，供分数表的 rate 列展示。
         let old_rate = load_f64(&self.throughput_rate_mibs);
@@ -449,6 +499,7 @@ impl Upstream {
         let new_rate = blend_rate_mibs(old_rate, last, now, self.quic_stale_secs(), mib_per_sec);
         store_f64(&self.throughput_rate_mibs, new_rate);
         self.throughput_updated_secs.store(now, Ordering::Relaxed);
+        let speed_mbps = mib_per_sec * MIB_TO_MBPS;
 
         if relative_mode {
             // 相对模式：只记录实测速率，不直接写 tcp_score。
@@ -650,6 +701,7 @@ impl Upstream {
     fn update_link_score(&self, raw: Option<u32>, score: &AtomicU32, last_update: &AtomicU64) {
         let Some(raw) = raw else { return };
         let raw = raw.clamp(0, 1000);
+        let _guard = self.lock_score();
 
         let now = now_secs();
         let last = last_update.load(Ordering::Relaxed);
@@ -673,6 +725,7 @@ impl Upstream {
     /// 质量按方向分开存：ShadowQUIC 的 Brutal 拥塞控制会主动制造下行丢包，
     /// 上行可能 0% 丢包而下行 40%，混成一个标量等于让后到的报告吃掉另一向。
     pub fn set_probe_quality(&self, q: f64, link: Option<&str>) {
+        let _guard = self.lock_score();
         let now = now_secs();
         match link {
             Some("downlink") => {
@@ -715,6 +768,7 @@ impl Upstream {
     }
 
     fn reset_scores(&self) {
+        let _guard = self.lock_score();
         self.tcp_score.store(DEFAULT_SCORE, Ordering::Relaxed);
         self.tcp_score_initialized.store(true, Ordering::Relaxed);
         self.quic_uplink_score
@@ -745,6 +799,10 @@ impl Upstream {
             Ordering::Relaxed,
             |prev| (prev > 0).then_some(now),
         );
+
+        // 代数递增放最后（仍在锁内）：任何先读了旧代数的 rescore/sample
+        // 写回在锁内比对时都会失败而丢弃；读到新代数的快照看到的是已清空状态。
+        self.score_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// 链路是否应当避让（忽略分数的策略靠它实现"优先剔除失败链路"）：

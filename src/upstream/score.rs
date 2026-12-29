@@ -239,6 +239,40 @@ pub async fn run_relative_score_task(state: Arc<AppState>, cancel: CancellationT
 /// 分数，最后给零吞吐证据的链路按组定上限。
 ///
 /// 从 `run_relative_score_task` 拆出来是为了能脱离 AppState 单测这一轮的完整语义。
+/// 相对评分的一轮快照。`epoch` 与字段在同一把分数锁内读取，惩罚发生后
+/// 写回前用它判断快照是否已过时。
+pub(super) struct RescoreSnap<'a> {
+    pub(super) up: &'a Arc<Upstream>,
+    pub(super) epoch: u64,
+    pub(super) rate: Option<f64>,
+    pub(super) q_up: Option<f64>,
+    pub(super) q_down: Option<f64>,
+}
+
+/// 收集相对评分快照。None 表示本轮没有新鲜样本，与"样本值恰好为 0"是两回事。
+pub(super) fn collect_rescore_snaps<'a>(
+    ups: &'a [Arc<Upstream>],
+    now: u64,
+    stale_secs: u64,
+) -> Vec<RescoreSnap<'a>> {
+    let is_fresh = |last: u64| last > 0 && now.saturating_sub(last) < stale_secs;
+    ups.iter()
+        .map(|up| {
+            let _guard = up.lock_score();
+            RescoreSnap {
+                up,
+                epoch: up.score_epoch.load(Ordering::Acquire),
+                rate: is_fresh(up.throughput_updated_secs.load(Ordering::Relaxed))
+                    .then(|| load_f64(&up.throughput_rate_mibs)),
+                q_up: is_fresh(up.probe_quality_up_secs.load(Ordering::Relaxed))
+                    .then(|| load_f64(&up.probe_quality_up)),
+                q_down: is_fresh(up.probe_quality_down_secs.load(Ordering::Relaxed))
+                    .then(|| load_f64(&up.probe_quality_down)),
+            }
+        })
+        .collect()
+}
+
 pub(super) fn rescore_round(
     ups: &[Arc<Upstream>],
     now: u64,
@@ -247,28 +281,19 @@ pub(super) fn rescore_round(
     max_q_up_ema: &mut HashMap<String, f64>,
     max_q_down_ema: &mut HashMap<String, f64>,
 ) {
-    // 1. 收集快照。None 表示本轮没有新鲜样本，与"样本值恰好为 0"是两回事。
-    struct Snap<'a> {
-        up: &'a Arc<Upstream>,
-        rate: Option<f64>,
-        q_up: Option<f64>,
-        q_down: Option<f64>,
-    }
-    let is_fresh = |last: u64| last > 0 && now.saturating_sub(last) < stale_secs;
-    let snaps: Vec<Snap> = ups
-        .iter()
-        .map(|up| Snap {
-            up,
-            rate: is_fresh(up.throughput_updated_secs.load(Ordering::Relaxed))
-                .then(|| load_f64(&up.throughput_rate_mibs)),
-            q_up: is_fresh(up.probe_quality_up_secs.load(Ordering::Relaxed))
-                .then(|| load_f64(&up.probe_quality_up)),
-            q_down: is_fresh(up.probe_quality_down_secs.load(Ordering::Relaxed))
-                .then(|| load_f64(&up.probe_quality_down)),
-        })
-        .collect();
+    let snaps = collect_rescore_snaps(ups, now, stale_secs);
+    apply_rescore_snaps(&snaps, now, max_rate_ema, max_q_up_ema, max_q_down_ema);
+}
 
-    // 2. 统计本轮各组 max，再对每组的 max 做 EMA
+pub(super) fn apply_rescore_snaps(
+    snaps: &[RescoreSnap<'_>],
+    now: u64,
+    max_rate_ema: &mut HashMap<String, f64>,
+    max_q_up_ema: &mut HashMap<String, f64>,
+    max_q_down_ema: &mut HashMap<String, f64>,
+) {
+    // 2. 统计本轮各组 max，再对每组的 max 做 EMA。已发生惩罚的旧快照
+    //    不再代表当前链路质量，不参与组内 max。
     #[derive(Default, Clone, Copy)]
     struct GroupMax {
         rate: f64,
@@ -276,7 +301,10 @@ pub(super) fn rescore_round(
         q_down: f64,
     }
     let mut cur_max: HashMap<&str, GroupMax> = HashMap::new();
-    for s in &snaps {
+    for s in snaps {
+        if s.up.score_epoch.load(Ordering::Acquire) != s.epoch {
+            continue;
+        }
         for g in &s.up.groups {
             let e = cur_max.entry(g.as_str()).or_default();
             if let Some(v) = s.rate {
@@ -297,8 +325,13 @@ pub(super) fn rescore_round(
     }
 
     // 3. 写入相对分。某个方向本轮没有新鲜样本就不写，保留上一次实测值。
-    for snap in &snaps {
+    for snap in snaps {
         let up = snap.up;
+        // 写回前在锁内复查代数：快照之后被惩罚（或重置）过就丢弃本轮写回。
+        let _guard = up.lock_score();
+        if up.score_epoch.load(Ordering::Acquire) != snap.epoch {
+            continue;
+        }
 
         if let Some(rel) = snap.q_up.and_then(|q| {
             avg_relative_over_groups(&up.groups, |g| {
@@ -330,7 +363,7 @@ pub(super) fn rescore_round(
 
     // 4. 按组给"零吞吐证据"的链路定上限
     let mut best_measured: HashMap<&str, u32> = HashMap::new();
-    for s in &snaps {
+    for s in snaps {
         if !s.up.tcp_score_initialized() {
             continue;
         }
@@ -340,7 +373,7 @@ pub(super) fn rescore_round(
             *e = (*e).max(sc);
         }
     }
-    for s in &snaps {
+    for s in snaps {
         if s.up.tcp_score_initialized() {
             continue;
         }
