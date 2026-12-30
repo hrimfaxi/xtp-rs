@@ -637,6 +637,8 @@ mod tests {
         assert_eq!(half_close_grace(600), Some(Duration::from_secs(600)));
     }
 
+    // ========== domain_matches_suffix ==========
+
     #[test]
     fn test_domain_matches_suffix() {
         // 1. 完全相等的情况
@@ -649,6 +651,7 @@ mod tests {
         // 2. 标准子域名匹配
         assert!(domain_matches_suffix("www.google.com", "google.com"));
         assert!(domain_matches_suffix("mail.www.google.com", "google.com"));
+        assert!(domain_matches_suffix("a.b.c.google.com", "google.com"));
         assert!(domain_matches_suffix("a.b.c.d.google.com", "google.com"));
 
         // 3. 相似但【不应该】匹配的情况（经典边界漏洞）
@@ -711,79 +714,6 @@ mod tests {
     #[test]
     fn test_canonical_domain_only_dot() {
         assert_eq!(canonical_domain("."), "");
-    }
-
-    // ========== domain_matches_suffix ==========
-
-    #[test]
-    fn test_domain_matches_suffix_exact() {
-        assert!(domain_matches_suffix("google.com", "google.com"));
-    }
-
-    #[test]
-    fn test_domain_matches_suffix_case_insensitive() {
-        assert!(domain_matches_suffix("Google.Com", "google.com"));
-    }
-
-    #[test]
-    fn test_domain_matches_suffix_single_subdomain() {
-        assert!(domain_matches_suffix("www.google.com", "google.com"));
-    }
-
-    #[test]
-    fn test_domain_matches_suffix_deep_subdomain() {
-        assert!(domain_matches_suffix("a.b.c.google.com", "google.com"));
-    }
-
-    #[test]
-    fn test_domain_matches_suffix_not_a_subdomain_1() {
-        assert!(!domain_matches_suffix("notgoogle.com", "google.com"));
-    }
-
-    #[test]
-    fn test_domain_matches_suffix_not_a_subdomain_2() {
-        assert!(!domain_matches_suffix("fakegoogle.com", "google.com"));
-    }
-
-    #[test]
-    fn test_domain_matches_suffix_longer_tld() {
-        assert!(!domain_matches_suffix("google.com.cn", "google.com"));
-    }
-
-    #[test]
-    fn test_domain_matches_suffix_shorter_domain() {
-        assert!(!domain_matches_suffix("com", "google.com"));
-    }
-
-    #[test]
-    fn test_domain_matches_suffix_trailing_dot_domain() {
-        assert!(domain_matches_suffix("google.com.", "google.com"));
-    }
-
-    #[test]
-    fn test_domain_matches_suffix_trailing_dot_suffix() {
-        assert!(domain_matches_suffix("google.com", "google.com."));
-    }
-
-    #[test]
-    fn test_domain_matches_suffix_both_trailing_dots() {
-        assert!(domain_matches_suffix("www.google.com.", "google.com."));
-    }
-
-    #[test]
-    fn test_domain_matches_suffix_empty_domain() {
-        assert!(!domain_matches_suffix("", "google.com"));
-    }
-
-    #[test]
-    fn test_domain_matches_suffix_empty_suffix() {
-        assert!(!domain_matches_suffix("google.com", ""));
-    }
-
-    #[test]
-    fn test_domain_matches_suffix_both_empty() {
-        // 与当前实现保持一致：空字符串视为相等
-        assert!(domain_matches_suffix("", ""));
     }
 
     #[test]
