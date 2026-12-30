@@ -99,15 +99,16 @@ fn find_http_header_end(buf: &[u8]) -> Option<usize> {
 fn looks_like_http_1x_request_line(line: &str) -> bool {
     let mut parts = line.split(' ');
 
-    let method = match parts.next() {
-        Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_uppercase()) => v,
-        _ => return false,
-    };
+    if parts
+        .next()
+        .is_none_or(|v| v.is_empty() || !v.bytes().all(|b| b.is_ascii_uppercase()))
+    {
+        return false;
+    }
 
-    let target = match parts.next() {
-        Some(v) if !v.is_empty() => v,
-        _ => return false,
-    };
+    if parts.next().is_none_or(str::is_empty) {
+        return false;
+    }
 
     let version = match parts.next() {
         Some(v) => v,
@@ -117,9 +118,6 @@ fn looks_like_http_1x_request_line(line: &str) -> bool {
     if parts.next().is_some() {
         return false;
     }
-
-    let _ = method;
-    let _ = target;
 
     matches!(version, "HTTP/1.0" | "HTTP/1.1")
 }
@@ -284,6 +282,36 @@ mod tests {
             sniff_http_host_from_prefix(&req, 4096),
             Err(HttpSniffError::ProtocolNotMatched)
         );
+    }
+
+    #[test]
+    fn looks_like_http_1x_request_line_validates_all_parts() {
+        let cases = [
+            ("GET / HTTP/1.1", true),
+            ("POST /a?b HTTP/1.0", true),
+            ("HEAD / HTTP/1.1", true),
+            // 方法必须非空且全大写
+            ("get / HTTP/1.1", false),
+            ("GeT / HTTP/1.1", false),
+            ("G3T / HTTP/1.1", false),
+            (" / HTTP/1.1", false),
+            // target 必须非空
+            ("GET  HTTP/1.1", false),
+            // 版本必须精确匹配 HTTP/1.0 或 HTTP/1.1
+            ("GET / HTTP/2", false),
+            ("GET /", false),
+            // 字段数必须恰好为 3
+            ("GET / HTTP/1.1 x", false),
+            ("", false),
+        ];
+
+        for (line, expected) in cases {
+            assert_eq!(
+                looks_like_http_1x_request_line(line),
+                expected,
+                "line: {line:?}"
+            );
+        }
     }
 
     #[test]
