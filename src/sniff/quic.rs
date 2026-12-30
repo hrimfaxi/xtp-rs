@@ -370,7 +370,9 @@ fn quic_parse_initial_frames(
                 quic_skip_connection_close_frame(frames, &mut off)?;
             }
             _ => {
-                return Err(UdpSniffError::ProtocolNotMatched);
+                // AEAD 已证明是正确密钥的真实包；未知帧可能来自扩展或异常客户端，
+                // 停止解析剩余帧、保留已写入的 CRYPTO，避免整包作废丢掉已获取的 SNI。
+                break;
             }
         }
     }
@@ -721,6 +723,26 @@ mod tests {
         crypto_data: &[u8],
         labels: (&str, &str, &str),
     ) -> Vec<u8> {
+        build_encrypted_initial_packet_with_trailing(
+            version,
+            dcid,
+            packet_number,
+            crypto_offset,
+            crypto_data,
+            labels,
+            &[],
+        )
+    }
+
+    fn build_encrypted_initial_packet_with_trailing(
+        version: u32,
+        dcid: &[u8],
+        packet_number: u32,
+        crypto_offset: u64,
+        crypto_data: &[u8],
+        labels: (&str, &str, &str),
+        trailing_frames: &[u8],
+    ) -> Vec<u8> {
         let (hp_label, key_label, iv_label) = labels;
         let salt = quic_initial_salt(version).expect("supported version");
         let (_, initial_hk) = Hkdf::<Sha256>::extract(Some(salt), dcid);
@@ -741,6 +763,7 @@ mod tests {
         quic_write_varint(&mut plaintext, crypto_offset);
         quic_write_varint(&mut plaintext, crypto_data.len() as u64);
         plaintext.extend_from_slice(crypto_data);
+        plaintext.extend_from_slice(trailing_frames);
         while plaintext.len() < 16 {
             plaintext.push(0x00); // PADDING
         }
@@ -875,6 +898,26 @@ mod tests {
             sniff_quic_sni_from_datagram_with_reassembly(&pkt, &mut reassembly),
             Err(UdpSniffError::ProtocolNotMatched)
         );
+    }
+
+    #[test]
+    fn sniff_quic_unknown_frame_after_crypto_keeps_sni() {
+        // CRYPTO 帧后跟非白名单帧（如 0x18 PATH_CHALLENGE）时，已解析的 ClientHello
+        // 不能被丢弃：停止解析剩余帧，仍应提取出 SNI。
+        let crypto = make_client_hello_crypto("unknown-frame.example.com");
+        let pkt = build_encrypted_initial_packet_with_trailing(
+            QUIC_VERSION_V1,
+            &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+            1,
+            0,
+            &crypto,
+            V1_LABELS,
+            &[0x18, 0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe],
+        );
+
+        let mut reassembly = QuicCryptoReassembly::new();
+        let host = sniff_quic_sni_from_datagram_with_reassembly(&pkt, &mut reassembly).unwrap();
+        assert_eq!(host, "unknown-frame.example.com");
     }
 
     #[test]
