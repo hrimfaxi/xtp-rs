@@ -60,7 +60,7 @@ impl std::fmt::Display for SessionLimitReached {
 /// 每个会话带一个接收 task、1~2 个 fd 和一份 `UDP_RECV_BUF_SIZE`（64 KiB）接收缓冲，
 /// 空闲超时前一直占着：没有上限时，客户端每次换源端口就能让内存与 fd 随"新建速率
 /// × 空闲超时"一起涨。上限只拒绝新 key，既有会话不受影响，GC 会在空闲超时后腾出位置。
-/// 1024 个会话约合 64 MiB 缓冲，低内存机型可按需调小。
+/// 1024 个会话约合 64 MiB 缓冲；如需调小需修改此常量并重新编译。
 const UDP_MAX_SESSIONS: usize = 1024;
 
 pub struct UdpRuntime {
