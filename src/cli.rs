@@ -1173,6 +1173,11 @@ impl Config {
             bail!("health_check_fail_threshold must be > 0 when health_check is enabled");
         }
 
+        // 超时为 0 时探测 deadline 立即到期，每一轮必然失败并把全部上游标死亡。
+        if self.health_check_interval_secs > 0 && self.health_check_timeout_secs == 0 {
+            bail!("health_check_timeout_secs must be > 0 when health_check is enabled");
+        }
+
         // 启用健康检查时，health_check_host 会被直接当作 SOCKS5 Domain 与 Host 头。
         // 空串/带 scheme/带路径都会让每次探测必然失败，达到阈值后所有上游被标死亡。
         if self.health_check_interval_secs > 0 {
@@ -2638,6 +2643,31 @@ addr = "127.0.0.1:1080"
             "旧键不应误报 unknown"
         );
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn health_check_timeout_required_when_enabled() {
+        // 禁用时（interval=0）timeout 不参与探测，填 0 也无妨
+        let mut off = minimal_config();
+        off.health_check_interval_secs = 0;
+        off.health_check_timeout_secs = 0;
+        assert!(off.validate().is_ok());
+
+        // 启用时 timeout=0 必须被拒：deadline 立即到期，全部上游被误判死亡
+        let mut cfg = minimal_config();
+        cfg.health_check_interval_secs = 30;
+        cfg.health_check_timeout_secs = 0;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("health_check_timeout_secs"),
+            "timeout=0 应被拒，got: {err}"
+        );
+
+        // 启用时正值正常通过
+        let mut ok = minimal_config();
+        ok.health_check_interval_secs = 30;
+        ok.health_check_timeout_secs = 1;
+        assert!(ok.validate().is_ok());
     }
 
     #[test]
