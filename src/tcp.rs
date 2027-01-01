@@ -154,6 +154,18 @@ fn connect_timeout_error(what: &'static str) -> anyhow::Error {
     anyhow::Error::from(std::io::Error::from_raw_os_error(libc::ETIMEDOUT)).context(what)
 }
 
+/// 给建连 future 套统一超时，并把超时转成带 `ETIMEDOUT` 的错误，
+/// 避免各调用点各写一套分类口径。
+async fn with_connect_timeout<T>(
+    fut: impl std::future::Future<Output = Result<T>>,
+    timeout: std::time::Duration,
+    what: &'static str,
+) -> Result<T> {
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| connect_timeout_error(what))?
+}
+
 pub fn decide_tcp_upstream_target(
     orig_dst: SocketAddr,
     direct: bool,
@@ -182,14 +194,16 @@ pub async fn connect_tcp_upstream(
     match target {
         TcpUpstreamTarget::Direct(addr) => {
             debug!(addr = %addr, "direct connect");
-            tokio::time::timeout(timeout, direct_connect(*addr, fwmark, tcp_nodelay))
-                .await
-                .map_err(|_| anyhow!("direct connect timeout"))?
+            with_connect_timeout(
+                direct_connect(*addr, fwmark, tcp_nodelay),
+                timeout,
+                "direct connect timeout",
+            )
+            .await
         }
         TcpUpstreamTarget::Socks5Ip(addr) => {
             debug!(addr = %addr, "proxy connect by ip");
-            tokio::time::timeout(
-                timeout,
+            with_connect_timeout(
                 socks5_connect(
                     Socks5Target::Ip(*addr),
                     socks5_addr,
@@ -197,14 +211,14 @@ pub async fn connect_tcp_upstream(
                     creds,
                     tcp_nodelay,
                 ),
+                timeout,
+                "SOCKS5 connect timeout",
             )
             .await
-            .map_err(|_| connect_timeout_error("SOCKS5 connect timeout"))?
         }
         TcpUpstreamTarget::Socks5Domain { host, port } => {
             debug!(host = %host, port = port, "proxy connect by hostname");
-            tokio::time::timeout(
-                timeout,
+            with_connect_timeout(
                 socks5_connect(
                     Socks5Target::Domain(host.as_str(), *port),
                     socks5_addr,
@@ -212,9 +226,10 @@ pub async fn connect_tcp_upstream(
                     creds,
                     tcp_nodelay,
                 ),
+                timeout,
+                "SOCKS5 connect timeout",
             )
             .await
-            .map_err(|_| connect_timeout_error("SOCKS5 connect timeout"))?
         }
     }
 }
@@ -392,12 +407,12 @@ pub async fn connect_tcp_target(
                 let target = decide_tcp_upstream_target(orig_dst, true, None);
                 if let TcpUpstreamTarget::Direct(target_addr) = target {
                     let timeout = std::time::Duration::from_secs(state.config.connect_timeout_secs);
-                    let upstream = tokio::time::timeout(
-                        timeout,
+                    let upstream = with_connect_timeout(
                         direct_connect(target_addr, state.config.fwmark, state.config.tcp_nodelay),
+                        timeout,
+                        "direct connect timeout",
                     )
-                    .await
-                    .map_err(|_| connect_timeout_error("direct connect timeout"))??;
+                    .await?;
                     return Ok(TcpConnection { upstream, up: None });
                 }
             }
@@ -426,12 +441,12 @@ pub async fn connect_tcp_target(
     let (upstream, up, use_cache, cache_hit) = match target {
         TcpUpstreamTarget::Direct(target_addr) => {
             let timeout = std::time::Duration::from_secs(state.config.connect_timeout_secs);
-            let s = tokio::time::timeout(
-                timeout,
+            let s = with_connect_timeout(
                 direct_connect(target_addr, state.config.fwmark, state.config.tcp_nodelay),
+                timeout,
+                "direct connect timeout",
             )
-            .await
-            .map_err(|_| connect_timeout_error("direct connect timeout"))??;
+            .await?;
             (s, None, false, false)
         }
         _ => {
@@ -973,6 +988,24 @@ mod tests {
             }
             _ => panic!("expected Socks5Domain"),
         }
+    }
+
+    /// 建连超时错误必须携带 ETIMEDOUT，供 `socks5_in::rep_code_for` 映射成
+    /// 0x06；纯文本错误只能退化成 0x01。用 pending future + 暂停时钟验证，
+    /// 不依赖真实网络可达性。
+    #[tokio::test(start_paused = true)]
+    async fn with_connect_timeout_maps_timeout_to_etimedout() {
+        let err = with_connect_timeout(
+            std::future::pending::<Result<TcpStream>>(),
+            std::time::Duration::from_secs(1),
+            "direct connect timeout",
+        )
+        .await
+        .unwrap_err();
+        let io_err = err
+            .downcast_ref::<std::io::Error>()
+            .expect("超时错误底层应为 io::Error");
+        assert_eq!(io_err.raw_os_error(), Some(libc::ETIMEDOUT));
     }
 
     // ===== 半关闭静默超时：真实 loopback socket 集成测试 =====
