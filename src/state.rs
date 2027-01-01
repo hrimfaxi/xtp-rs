@@ -1195,17 +1195,25 @@ impl AppState {
         let (tcp_v4, tcp_v6) = create_tproxy_tcp_listeners(listen_ip, listen_port)?;
 
         if let Some(l) = tcp_v4 {
+            let listen_addr = l
+                .local_addr()
+                .context("failed to get TPROXY TCP (IPv4) listen address")?;
             info!("TPROXY TCP (IPv4) on 0.0.0.0:{}", listen_port);
             let state = Arc::clone(self);
-            self.tcp_listeners
-                .spawn(|cancel| async move { tcp_accept_loop(l, state, cancel).await });
+            self.tcp_listeners.spawn(|cancel| async move {
+                tcp_accept_loop(l, listen_addr, state, cancel).await
+            });
         }
 
         if let Some(l) = tcp_v6 {
+            let listen_addr = l
+                .local_addr()
+                .context("failed to get TPROXY TCP (IPv6) listen address")?;
             info!("TPROXY TCP (IPv6) on [::]:{}", listen_port);
             let state = Arc::clone(self);
-            self.tcp_listeners
-                .spawn(|cancel| async move { tcp_accept_loop(l, state, cancel).await });
+            self.tcp_listeners.spawn(|cancel| async move {
+                tcp_accept_loop(l, listen_addr, state, cancel).await
+            });
         }
 
         if self.config.udp {

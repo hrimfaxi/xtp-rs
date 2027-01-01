@@ -621,7 +621,7 @@ fn accept_retry_immediately(e: &std::io::Error) -> bool {
 /// 瞬态错误（RST、上游/路由抖动）是高并发下的常态，降为 debug 免得刷屏；
 /// 需要退避的资源耗尽与致命错误才是要人看见的。
 ///
-/// port-forward 与 socks5 入站共用这一份，避免修了一处漏掉另一处。
+/// tproxy 主循环、port-forward 与 socks5 入站共用这一份，避免修了一处漏掉另一处。
 async fn accept_with_backoff(
     listener: &TcpListener,
     listen_addr: SocketAddr,
@@ -841,6 +841,7 @@ pub async fn run_socks5_in_accept_loop(
 
 pub async fn tcp_accept_loop(
     listener: TcpListener,
+    listen_addr: SocketAddr,
     state: Arc<AppState>,
     cancel: CancellationToken,
 ) {
@@ -852,56 +853,38 @@ pub async fn tcp_accept_loop(
                 break;
             }
             // accept 分支放到后面
-            res = listener.accept() => {
-                match res {
-                    Ok((stream, peer_addr)) => {
-                        // 回程方向（上游 -> 客户端）；accept 循环里丢弃错误，理由同上。
-                        if state.config.tcp_nodelay {
-                            let _ = stream.set_nodelay(true);
-                        }
-                        let state_for_task = state.clone();
-                        state.tcp_handlers.spawn(|cancel| async move {
-                            tokio::select! {
-                                biased;
-                                _ = cancel.cancelled() => {
-                                    debug!(peer = %peer_addr, "TCP handler cancelled");
-                                }
-                                _ = async {
-                                    let state = state_for_task;
-                                    let orig_dst = match stream.local_addr() {
-                                        Ok(addr) => addr,
-                                        Err(e) => {
-                                            error!(error = format!("{:#}", e), "failed to get local_addr");
-                                            return;
-                                        }
-                                    };
-
-                                    debug!(peer = %peer_addr, orig_dst = %orig_dst, "TCP connection");
-                                    if let Err(e) = handle_tcp_connection(stream, peer_addr, orig_dst, state).await {
-                                            error!(peer = %peer_addr, error = format!("{:#}", e), "tcp handling error");
-                                    }
-                                } => {}
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        // 非 WouldBlock 的错误不会清除 socket readiness，立刻重试会马上返回
-                        // 同一个错误：空转一个核并刷爆日志。瞬态错误降为 debug 免得刷屏。
-                        let immediate = accept_retry_immediately(&e);
-                        if immediate {
-                            debug!(
-                                error = format!("{:#}", e),
-                                "failed to accept TCP connection, retrying"
-                            );
-                        } else {
-                            error!(
-                                error = format!("{:#}", e),
-                                "failed to accept TCP connection, backing off"
-                            );
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
-                    }
+            accepted = accept_with_backoff(&listener, listen_addr, "tproxy TCP") => {
+                let Some((stream, peer_addr)) = accepted else {
+                    continue;
+                };
+                // 回程方向（上游 -> 客户端）；accept 循环里丢弃错误，理由同上。
+                if state.config.tcp_nodelay {
+                    let _ = stream.set_nodelay(true);
                 }
+                let state_for_task = state.clone();
+                state.tcp_handlers.spawn(|cancel| async move {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            debug!(peer = %peer_addr, "TCP handler cancelled");
+                        }
+                        _ = async {
+                            let state = state_for_task;
+                            let orig_dst = match stream.local_addr() {
+                                Ok(addr) => addr,
+                                Err(e) => {
+                                    error!(error = format!("{:#}", e), "failed to get local_addr");
+                                    return;
+                                }
+                            };
+
+                            debug!(peer = %peer_addr, orig_dst = %orig_dst, "TCP connection");
+                            if let Err(e) = handle_tcp_connection(stream, peer_addr, orig_dst, state).await {
+                                    error!(peer = %peer_addr, error = format!("{:#}", e), "tcp handling error");
+                            }
+                        } => {}
+                    }
+                });
             }
         }
     }
