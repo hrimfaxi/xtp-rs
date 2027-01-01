@@ -58,6 +58,7 @@ DEFAULT_UPSTREAM="127.0.0.1:10808"
 
 BINARY_SRC=""
 UPSTREAM=$DEFAULT_UPSTREAM
+UPSTREAM_GIVEN=0
 FORCE=0
 DRY_RUN=0
 NO_START=0
@@ -94,7 +95,7 @@ usage() {
   cat <<EOF
 用法：$0 [选项]
 
-  -u, --upstream ADDR    上游 SOCKS5 地址（默认 $DEFAULT_UPSTREAM）
+  -u, --upstream ADDR    上游 SOCKS5 地址（默认 $DEFAULT_UPSTREAM；交互安装会询问并用它作默认值）
       --binary PATH      用本地二进制，跳过架构识别和程序下载
       --root DIR         全部装到 DIR 下而不是 /，且不动 systemd（打包 / 预演）
       --force            重新生成配置（默认保留已存在的配置）
@@ -230,6 +231,260 @@ PROXY_SCRIPTS="$REQUIRED_SCRIPTS update-chnroute.sh stats_reporter.sh"
 
 # 运行时路径统一加 --root 前缀；写进文件里的内容仍是绝对运行时路径
 p() { printf '%s%s' "$ROOT" "$1"; }
+
+# ---------------------------------------------------------------- 上游地址与探测
+
+# 拆出 host / port 并做基本形状校验：必须是 IP:端口，IPv6 要带方括号。
+# 成功时设置 UPSTREAM_HOST / UPSTREAM_PORT 并返回 0；真正合法的 SocketAddr
+# 仍由候选二进制的 -T 把关，这里只拦掉明显填错的，免得把错地址写进配置。
+split_upstream_addr() {
+  addr=$1
+  case $addr in
+  \[*\]:*)
+    host=${addr#\[}
+    port=${host##*\]:}
+    host=${host%\]:*}
+    ;;
+  *:*:*)
+    return 1
+    ;;
+  *:*)
+    host=${addr%:*}
+    port=${addr##*:}
+    ;;
+  *)
+    return 1
+    ;;
+  esac
+  [ -n "$host" ] && [ -n "$port" ] || return 1
+  case $port in *[!0-9]*) return 1 ;; esac
+  # 去掉前导零再比范围：shell 算术会把 010 当八进制
+  pnum=$port
+  while [ "${pnum#0}" != "$pnum" ]; do pnum=${pnum#0}; done
+  [ -n "$pnum" ] || return 1
+  [ "$pnum" -ge 1 ] && [ "$pnum" -le 65535 ] || return 1
+  case $host in
+  *:*)
+    # IPv6 字面量：只允许十六进制、冒号与点（IPv4-mapped）
+    case $host in *[!0-9A-Fa-f:.]*) return 1 ;; esac
+    ;;
+  *)
+    case $host in *[!0-9.]*) return 1 ;; esac
+    ;;
+  esac
+  UPSTREAM_HOST=$host
+  UPSTREAM_PORT=$pnum
+  return 0
+}
+
+trim_input() {
+  printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+# 交互式询问上游。只在标准输出是终端时启用：`curl ... | sh` 时 stdin 是脚本
+# 本身，必须从 /dev/tty 读；测试里 stdout 被命令替换接管，也不会卡在提示上。
+prompt_interactive() {
+  [ -t 1 ] || return 1
+  if (exec </dev/tty) 2>/dev/null; then
+    PROMPT_IN=/dev/tty
+  elif [ -t 0 ]; then
+    PROMPT_IN=/dev/stdin
+  else
+    return 1
+  fi
+  return 0
+}
+
+# 从 fd 3（由 prompt_upstream 打开的 $PROMPT_IN）读一行。
+# 必须打开一次连续读：每次重新打开文件会回到第一行；终端上也不应反复 open/close。
+# EOF 且没读到内容时置 PROMPT_EOF=1。
+prompt_read() {
+  PROMPT_LINE=""
+  PROMPT_EOF=0
+  if ! IFS= read -r PROMPT_LINE <&3; then
+    [ -n "$PROMPT_LINE" ] || PROMPT_EOF=1
+  fi
+  return 0
+}
+
+# 真正的 SOCKS5 无认证握手（与 xtp-rs 客户端发的完全一致：只提供 0x00）。
+# 优先 python3，其次 nc，再次 bash 的 /dev/tcp。返回：
+#   0 = 握手成功  1 = 不可达 / 不是 SOCKS5  2 = 服务要求认证/拒绝无认证
+# 信息放在 PROBE_MSG。
+probe_socks5_python() { # probe_socks5_python HOST PORT
+  probe_py_rc=0
+  probe_out=$(python3 - "$1" "$2" 2>&1 <<'PY'
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+try:
+    s = socket.create_connection((host, port), timeout=3)
+except OSError as e:
+    print("无法连接：%s" % (e.strerror or e))
+    sys.exit(2)
+try:
+    s.settimeout(3)
+    s.sendall(b"\x05\x01\x00")
+    resp = b""
+    while len(resp) < 2:
+        chunk = s.recv(2 - len(resp))
+        if not chunk:
+            break
+        resp += chunk
+except OSError as e:
+    print("SOCKS5 握手失败：%s" % (e.strerror or e))
+    sys.exit(3)
+finally:
+    s.close()
+if len(resp) != 2:
+    print("SOCKS5 握手期间连接被关闭")
+    sys.exit(3)
+if resp[0] != 0x05:
+    print("不是 SOCKS5 服务（版本字节 0x%02x）" % resp[0])
+    sys.exit(3)
+if resp[1] == 0x00:
+    sys.exit(0)
+if resp[1] == 0xFF:
+    print("SOCKS5 服务不接受无认证方式（可能需要用户名/密码）")
+    sys.exit(4)
+print("SOCKS5 服务要求不支持的认证方式 0x%02x（生成的配置未配置认证）" % resp[1])
+sys.exit(4)
+PY
+) || probe_py_rc=$?
+  case $probe_py_rc in
+  0)
+    PROBE_MSG=""
+    return 0
+    ;;
+  2 | 3)
+    PROBE_MSG=${probe_out:-"SOCKS5 握手失败"}
+    return 1
+    ;;
+  4)
+    PROBE_MSG=${probe_out:-"SOCKS5 服务要求认证"}
+    return 2
+    ;;
+  *)
+    PROBE_MSG="python3 探测异常（退出码 $probe_py_rc）${probe_out:+：$probe_out}"
+    return 1
+    ;;
+  esac
+}
+
+probe_socks5_nc() { # probe_socks5_nc HOST PORT
+  probe_hex=$(printf '\005\001\000' |
+    timeout 4 nc -w 2 "$1" "$2" 2>/dev/null |
+    od -An -tx1 | tr -d ' \n') || true
+  probe_eval_hex
+}
+
+probe_socks5_bash() { # probe_socks5_bash HOST PORT
+  probe_hex=$(timeout 4 bash -c '
+    exec 3<>"/dev/tcp/$1/$2" || exit 1
+    printf "\005\001\000" >&3
+    dd bs=1 count=2 <&3 2>/dev/null | od -An -tx1
+  ' _ "$1" "$2" 2>/dev/null | tr -d ' \n') || true
+  probe_eval_hex
+}
+
+probe_eval_hex() {
+  case $probe_hex in
+  0500)
+    PROBE_MSG=""
+    return 0
+    ;;
+  0502 | 05ff)
+    PROBE_MSG="SOCKS5 服务不接受无认证方式（可能需要用户名/密码）"
+    return 2
+    ;;
+  "")
+    PROBE_MSG="无法连接，或超时前没收到 SOCKS5 握手响应"
+    return 1
+    ;;
+  05)
+    PROBE_MSG="SOCKS5 握手响应不完整"
+    return 1
+    ;;
+  05*)
+    PROBE_MSG="SOCKS5 服务要求不支持的认证方式（响应 0x$probe_hex）"
+    return 2
+    ;;
+  *)
+    PROBE_MSG="不是 SOCKS5 服务（握手响应 0x$probe_hex）"
+    return 1
+    ;;
+  esac
+}
+
+probe_upstream() { # probe_upstream ADDR
+  if ! split_upstream_addr "$1"; then
+    PROBE_MSG="地址格式不对"
+    return 1
+  fi
+  probe_host=$UPSTREAM_HOST
+  probe_port=$UPSTREAM_PORT
+  if command -v python3 >/dev/null 2>&1; then
+    probe_socks5_python "$probe_host" "$probe_port"
+    return $?
+  fi
+  if command -v nc >/dev/null 2>&1; then
+    probe_socks5_nc "$probe_host" "$probe_port"
+    return $?
+  fi
+  if command -v bash >/dev/null 2>&1; then
+    probe_socks5_bash "$probe_host" "$probe_port"
+    return $?
+  fi
+  PROBE_MSG="未找到 python3 / nc / bash，无法测试 SOCKS5 握手"
+  return 3
+}
+
+prompt_upstream() {
+  exec 3<"$PROMPT_IN" || die "打不开交互输入 $PROMPT_IN"
+  while :; do
+    printf '请输入 SOCKS5 上游地址（IP:端口）[%s]: ' "$DEFAULT_UPSTREAM"
+    prompt_read
+    [ "$PROMPT_EOF" -eq 0 ] ||
+      die "输入已结束，无法确认上游地址（非交互安装请用 --upstream）"
+    up_addr=$(trim_input "$PROMPT_LINE")
+    [ -n "$up_addr" ] || up_addr=$DEFAULT_UPSTREAM
+    if ! split_upstream_addr "$up_addr"; then
+      warn "地址格式不对：'$up_addr'（要写成 IP:端口，例如 $DEFAULT_UPSTREAM）"
+      continue
+    fi
+    printf '正在测试 %s ...\n' "$up_addr"
+    up_rc=0
+    probe_upstream "$up_addr" || up_rc=$?
+    case $up_rc in
+    0)
+      ok "[+] 上游 $up_addr 可用（SOCKS5 无认证握手成功）"
+      UPSTREAM=$up_addr
+      return 0
+      ;;
+    3)
+      # 探测工具都没有：不能把「测不了」当成「不可用」，提示后照常使用
+      warn "$PROBE_MSG"
+      UPSTREAM=$up_addr
+      return 0
+      ;;
+    *)
+      warn "上游 $up_addr 测试失败：$PROBE_MSG"
+      printf '仍要使用 %s 吗？[y/N]: ' "$up_addr"
+      prompt_read
+      [ "$PROMPT_EOF" -eq 0 ] || die "输入已结束，已取消安装"
+      up_ans=$(trim_input "$PROMPT_LINE")
+      case $up_ans in
+      y | Y | yes | YES | Yes)
+        UPSTREAM=$up_addr
+        return 0
+        ;;
+      *)
+        printf '请重新输入地址。\n'
+        ;;
+      esac
+      ;;
+    esac
+  done
+}
 
 # ---------------------------------------------------------------- 临时目录清理
 
@@ -431,6 +686,7 @@ while [ $# -gt 0 ]; do
       die "$1 需要非空地址"
     fi
     UPSTREAM=$2
+    UPSTREAM_GIVEN=1
     shift 2
     ;;
   --binary)
@@ -467,6 +723,9 @@ fi
 case ${UPSTREAM##*:} in
 "" | *[!0-9]*) die "上游端口必须是数字：'$UPSTREAM'（例如 $DEFAULT_UPSTREAM）" ;;
 esac
+if ! split_upstream_addr "$UPSTREAM"; then
+  die "上游地址必须是 IP:端口（IPv6 加方括号，例如 [::1]:1080，端口 1-65535）：'$UPSTREAM'"
+fi
 
 # 装到 --root 下时完全不碰 systemd，也就不需要 root
 if [ -z "$ROOT" ] && [ "$DRY_RUN" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
@@ -479,6 +738,16 @@ CONFIG_FILE=$(p "$CONFIG_DIR/config.toml")
 UNIT_FILE=$(p "$UNIT_DIR/$UNIT_NAME")
 MODULES_FILE=$(p "$MODULES_LOAD_DIR/$MODULES_NAME")
 ENV_FILE=$(p "$DEFAULT_ENV_DIR/$ENV_NAME")
+
+# ---------------------------------------------------------------- 交互询问上游
+
+# 只有会重新生成配置、没给 --upstream、并且标准输出是终端时才询问。
+# 保留已有配置时不问：那个文件根本不会重写，问了也不会生效。
+if [ "$UPSTREAM_GIVEN" -eq 0 ] &&
+  { [ "$FORCE" -eq 1 ] || [ ! -f "$CONFIG_FILE" ]; } &&
+  prompt_interactive; then
+  prompt_upstream
+fi
 
 # ---------------------------------------------------------------- 临时目录
 

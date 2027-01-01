@@ -224,6 +224,26 @@ exit 0
 FAKE
 chmod 755 "$FAKE_BIN/wget"
 
+# 假 python3：只给上游探测用（`python3 - HOST PORT`，脚本正文走标准输入）。
+# 默认模拟握手成功；环境变量可让它模拟各类失败。
+PROBE_BIN="$WORK/bin-probe"
+mkdir -p "$PROBE_BIN"
+cat >"$PROBE_BIN/python3" <<'FAKE'
+#!/bin/sh
+cat >/dev/null
+[ -n "${FAKE_PROBE_ARGS:-}" ] && printf '%s\n' "$*" >>"$FAKE_PROBE_ARGS"
+port=$3
+if [ -n "${FAKE_PROBE_FAIL_PORT:-}" ] && [ "$port" = "$FAKE_PROBE_FAIL_PORT" ]; then
+  printf '%s\n' "${FAKE_PROBE_FAIL_MSG:-无法连接：Connection refused}"
+  exit 2
+fi
+if [ -n "${FAKE_PROBE_MSG:-}" ]; then
+  printf '%s\n' "$FAKE_PROBE_MSG"
+fi
+exit "${FAKE_PROBE_RC:-0}"
+FAKE
+chmod 755 "$PROBE_BIN/python3"
+
 # 桩二进制：-T 的退出码由 STUB_RC 决定；被调用时往 STUB_MARKER 记账（用来断言
 # --dry-run 没有执行已有二进制）。-T 输出要忠实模仿真实程序：规范化后的配置打到
 # stdout，安装脚本靠它读 mmdb_path / listen / fwmark —— 桩不回显的话，那几条
@@ -308,7 +328,9 @@ install_ok() { # install_ok <沙箱> [额外参数...]
 
 : >"$WORK/fn.sh"
 for fn in probe_little_endian resolve_machine target_name config_body cfg_str cfg_raw \
-  _sh_read_const sh_const_num sh_const_str fetch; do
+  _sh_read_const sh_const_num sh_const_str fetch \
+  split_upstream_addr trim_input probe_eval_hex probe_socks5_python probe_socks5_nc \
+  probe_socks5_bash probe_upstream prompt_read prompt_upstream; do
   sed -n "/^$fn()/,/^}/p" "$SRC" >>"$WORK/fn.sh"
   # 一行式定义（sh_const_num() { ...; }）没有单独一行的 }，单独抽出来
   grep "^$fn() {.*; }\$" "$SRC" >>"$WORK/fn.sh"
@@ -469,6 +491,225 @@ const_case sh_const_str '规范赋值加 export 重定义' 'XTP_TABLE_NAME=a
 export XTP_TABLE_NAME=b' XTP_TABLE_NAME 拒绝
 const_case sh_const_str 变量展开 'XTP_TABLE_NAME="$HOME"' XTP_TABLE_NAME 拒绝
 const_case sh_const_str 未定义 'XTP_OTHER=1' XTP_TABLE_NAME ""
+
+# ---------------------------------------------------------------- 1b. 上游地址与探测
+
+split_case() { # split_case <期望 HOST|PORT 或 拒绝> <描述> <地址>
+  want=$1
+  sc_desc=$2
+  sc_addr=$3
+  got=$(
+    # shellcheck disable=SC1090
+    . "$WORK/fn.sh"
+    split_upstream_addr "$sc_addr" || exit 1
+    printf '%s|%s' "$UPSTREAM_HOST" "$UPSTREAM_PORT"
+  ) 2>/dev/null
+  rc=$?
+  if [ "$want" = "拒绝" ]; then
+    if [ "$rc" -ne 0 ]; then
+      pass "$sc_desc"
+    else
+      fail "$sc_desc" "接受了，拆出「$got」"
+    fi
+  elif [ "$rc" -eq 0 ] && [ "$got" = "$want" ]; then
+    pass "$sc_desc"
+  else
+    fail "$sc_desc" "实际「$got」（rc=$rc）"
+  fi
+}
+
+split_case '127.0.0.1|10808' '上游地址 IPv4:端口' '127.0.0.1:10808'
+split_case '::1|1080' '上游地址 方括号 IPv6' '[::1]:1080'
+split_case '10.0.0.2|2080' '上游地址 端口前导零按十进制' '10.0.0.2:02080'
+split_case 拒绝 '上游地址 缺端口' 'example.com'
+split_case 拒绝 '上游地址 域名带端口' 'example.com:1080'
+split_case 拒绝 '上游地址 端口非数字' '127.0.0.1:abc'
+split_case 拒绝 '上游地址 端口 0' '127.0.0.1:0'
+split_case 拒绝 '上游地址 端口越界' '127.0.0.1:65536'
+split_case 拒绝 '上游地址 裸 IPv6 缺方括号' '::1:1080'
+split_case 拒绝 '上游地址 空主机' ':1080'
+
+# 探测结果映射：假 python3 的退出码 → probe_upstream 的返回码与 PROBE_MSG
+probe_case() { # probe_case <描述> <地址> <期望 rc> <期望输出子串>
+  pc_desc=$1
+  pc_addr=$2
+  pc_want_rc=$3
+  pc_want_msg=$4
+  pc_out=$(
+    # shellcheck disable=SC1090
+    PATH="$PROBE_BIN:$PATH" FAKE_PROBE_RC="${FAKE_PROBE_RC:-0}" \
+      FAKE_PROBE_MSG="${FAKE_PROBE_MSG:-}" FAKE_PROBE_FAIL_PORT="${FAKE_PROBE_FAIL_PORT:-}" \
+      . "$WORK/fn.sh"
+    rc=0
+    probe_upstream "$pc_addr" || rc=$?
+    printf '%s|%s' "$rc" "$PROBE_MSG"
+  )
+  if printf '%s\n' "$pc_out" | grep -q "^$pc_want_rc|.*$pc_want_msg"; then
+    pass "$pc_desc"
+  else
+    fail "$pc_desc" "实际「$pc_out」（期望 rc=$pc_want_rc，含「$pc_want_msg」）"
+  fi
+}
+
+probe_case '探测成功 → 0' 127.0.0.1:1080 0 ''
+FAKE_PROBE_RC=2 FAKE_PROBE_MSG='SOCKS5 握手失败' \
+  probe_case '探测连不上 → 1' 127.0.0.1:1080 1 'SOCKS5 握手失败'
+FAKE_PROBE_RC=2 FAKE_PROBE_MSG='无法连接：Connection refused' \
+  probe_case '探测连接失败信息透传' 127.0.0.1:1080 1 'Connection refused'
+FAKE_PROBE_RC=4 FAKE_PROBE_MSG='SOCKS5 服务不接受无认证方式（可能需要用户名/密码）' \
+  probe_case '探测要求认证 → 2' 127.0.0.1:1080 2 '不接受无认证方式'
+FAKE_PROBE_RC=7 FAKE_PROBE_MSG='boom' probe_case '探测程序异常 → 1' 127.0.0.1:1080 1 '探测异常'
+
+# probe_upstream 拆方括号 IPv6 后把纯 host 交给探测程序
+probe_args_file="$WORK/probe-args"
+: >"$probe_args_file"
+pc_out=$(
+  # shellcheck disable=SC1090
+  PATH="$PROBE_BIN:$PATH" FAKE_PROBE_ARGS="$probe_args_file" . "$WORK/fn.sh"
+  probe_upstream '[::1]:1080' || true
+)
+[ "$(cat "$probe_args_file")" = "- ::1 1080" ] &&
+  pass "探测程序收到剥离方括号的 IPv6 host" ||
+  fail "探测程序收到剥离方括号的 IPv6 host" "实际「$(cat "$probe_args_file")」"
+
+# 三个探测工具都没有时返回 3（调用方警告后照常使用，不把「测不了」当不可用）
+empty_bin="$WORK/no-tools-bin"
+mkdir -p "$empty_bin"
+pc_out=$(
+  PATH="$empty_bin"
+  # shellcheck disable=SC1090
+  . "$WORK/fn.sh"
+  rc=0
+  probe_upstream 127.0.0.1:1080 || rc=$?
+  printf '%s|%s' "$rc" "$PROBE_MSG"
+)
+case $pc_out in
+3*未找到*) pass "缺探测工具时返回 3 并说明原因" ;;
+*) fail "缺探测工具时返回 3 并说明原因" "实际「$pc_out」" ;;
+esac
+
+# 真实探测代码走一次本地 SOCKS5 假服务器（仅回环，不联网），锁住内嵌 Python
+# 与协议字节；上面的用例只验证退出码映射，假 python3 不会发现 Python 代码写错。
+real_py3=$(command -v python3 2>/dev/null || true)
+if [ -n "$real_py3" ]; then
+  srv_ready="$WORK/socks-ready"
+  rm -f "$srv_ready"
+  "$real_py3" - "$srv_ready" <<'PY' &
+import os, socket, sys
+ready = sys.argv[1]
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+tmp = ready + ".tmp"
+with open(tmp, "w") as f:
+    f.write(str(s.getsockname()[1]))
+os.rename(tmp, ready)
+c, _ = s.accept()
+c.settimeout(2)
+if c.recv(3) == b"\x05\x01\x00":
+    c.sendall(b"\x05\x00")
+c.close()
+s.close()
+PY
+  srv_pid=$!
+  i=0
+  while [ ! -s "$srv_ready" ] && [ "$i" -lt 100 ]; do
+    i=$((i + 1))
+    sleep 0.05
+  done
+  if [ -s "$srv_ready" ]; then
+    srv_port=$(cat "$srv_ready")
+    real_out=$(
+      PATH="$(dirname "$real_py3"):/usr/bin:/bin:/usr/sbin" sh -c '
+        # shellcheck disable=SC1090
+        . "$1"
+        rc=0
+        probe_upstream "127.0.0.1:$2" || rc=$?
+        printf "%s|%s" "$rc" "$PROBE_MSG"
+      ' _ "$WORK/fn.sh" "$srv_port" 2>&1
+    )
+    if [ "$real_out" = "0|" ]; then
+      pass "真实探测：本地 SOCKS5 无认证握手成功"
+    else
+      fail "真实探测：本地 SOCKS5 无认证握手成功" "实际「$real_out」"
+    fi
+  else
+    fail "真实探测：本地 SOCKS5 无认证握手成功" "假服务器没起来"
+  fi
+  kill "$srv_pid" 2>/dev/null || true
+  wait "$srv_pid" 2>/dev/null || true
+fi
+
+# 交互提示：用文件当输入，验证默认值、校验循环、失败后确认/重输
+prompt_case() { # prompt_case <描述> <输入文件> <期望 UPSTREAM> <期望输出子串>
+  pt_desc=$1
+  pt_in=$2
+  pt_want_up=$3
+  pt_want_msg=$4
+  pt_out=$(
+    PATH="$PROBE_BIN:$PATH" FAKE_PROBE_RC="${FAKE_PROBE_RC:-0}" \
+      FAKE_PROBE_MSG="${FAKE_PROBE_MSG:-}" FAKE_PROBE_FAIL_PORT="${FAKE_PROBE_FAIL_PORT:-}" \
+      sh -c '
+        # shellcheck disable=SC1090
+        . "$1"
+        warn() { printf "WARN:%s\n" "$*"; }
+        ok() { printf "OK:%s\n" "$*"; }
+        die() { printf "DIE:%s\n" "$*"; exit 1; }
+        DEFAULT_UPSTREAM=127.0.0.1:10808
+        PROMPT_IN=$2
+        prompt_upstream
+        printf "UPSTREAM=%s\n" "$UPSTREAM"
+      ' _ "$WORK/fn.sh" "$pt_in"
+  )
+  pt_rc=$?
+  if [ "$pt_rc" -eq 0 ] && printf '%s\n' "$pt_out" | grep -qF "UPSTREAM=$pt_want_up" &&
+    printf '%s\n' "$pt_out" | grep -qF -- "$pt_want_msg"; then
+    pass "$pt_desc"
+  else
+    fail "$pt_desc" "rc=$pt_rc，输出不符（期望 UPSTREAM=$pt_want_up，含「$pt_want_msg」）"
+    printf '%s\n' "$pt_out" | sed 's/^/       /'
+  fi
+}
+
+pt_default="$WORK/prompt-default"
+printf '\n' >"$pt_default"
+prompt_case '交互提示 直接回车用默认 10808' "$pt_default" 127.0.0.1:10808 '握手成功'
+
+pt_custom="$WORK/prompt-custom"
+printf '127.0.0.1:1080\n' >"$pt_custom"
+prompt_case '交互提示 输入自定义地址' "$pt_custom" 127.0.0.1:1080 '可用'
+
+pt_format="$WORK/prompt-format"
+printf 'example.com\n127.0.0.1:2080\n' >"$pt_format"
+prompt_case '交互提示 格式不对重新输入' "$pt_format" 127.0.0.1:2080 '地址格式不对'
+
+pt_fail_no="$WORK/prompt-fail-no"
+printf '127.0.0.1:2080\nn\n127.0.0.1:3080\n' >"$pt_fail_no"
+FAKE_PROBE_FAIL_PORT=2080 prompt_case '交互提示 失败后选 n 重新输入' "$pt_fail_no" 127.0.0.1:3080 '请重新输入地址'
+
+pt_fail_yes="$WORK/prompt-fail-yes"
+printf '127.0.0.1:2080\ny\n' >"$pt_fail_yes"
+FAKE_PROBE_FAIL_PORT=2080 prompt_case '交互提示 失败后选 y 仍使用' "$pt_fail_yes" 127.0.0.1:2080 '仍要使用'
+
+pt_eof="$WORK/prompt-eof"
+: >"$pt_eof"
+if pt_out=$(
+  PATH="$PROBE_BIN:$PATH" sh -c '
+    # shellcheck disable=SC1090
+    . "$1"
+    warn() { printf "WARN:%s\n" "$*"; }
+    ok() { printf "OK:%s\n" "$*"; }
+    die() { printf "DIE:%s\n" "$*"; exit 1; }
+    PROMPT_IN=$2
+    prompt_upstream
+  ' _ "$WORK/fn.sh" "$pt_eof" 2>&1
+); then
+  fail "交互提示 EOF 时中止" "居然继续了"
+else
+  printf '%s\n' "$pt_out" | grep -qF '输入已结束' &&
+    pass "交互提示 EOF 时中止" ||
+    fail "交互提示 EOF 时中止" "退出了但没说明原因：$pt_out"
+fi
 
 # ---------------------------------------------------------------- 2. 空参数
 
@@ -708,6 +949,71 @@ if install_ok "$SB" --upstream 10.0.0.2:2080; then
   printf '%s\n' "$OUT" | grep -qF '上游：    10.0.0.2:2080' &&
     pass "摘要播报本次指定的上游" ||
     fail "摘要播报本次指定的上游" "摘要里没有"
+fi
+
+# ---------------------------------------------------------------- 6b. 终端交互询问
+
+# 真正的交互路径（提示、探测、失败后允许继续）只有 stdout 是终端时才会走。
+# 普通用例的 stdout 都被命令替换接管，所以这里用 script(1) 造一个 pty。
+if command -v script >/dev/null 2>&1; then
+  SB="$WORK/sb-pty-default"
+  new_bare_sandbox "$SB"
+  PTY_OUT=$(printf '\n' | PATH="$PROBE_BIN:$FAKE_BIN:$PATH" \
+    script -qec "sh \"$SRC\" --root \"$SB\" --binary \"$STUB\" --dry-run" /dev/null 2>&1)
+  if printf '%s\n' "$PTY_OUT" | grep -qF '请输入 SOCKS5 上游地址' &&
+    printf '%s\n' "$PTY_OUT" | grep -qF '握手成功' &&
+    printf '%s\n' "$PTY_OUT" | grep -qF 'addr = "127.0.0.1:10808"'; then
+    pass "终端交互：提示输入，回车用默认 10808"
+  else
+    fail "终端交互：提示输入，回车用默认 10808" "输出不含提示 / 成功信息 / 默认地址"
+    printf '%s\n' "$PTY_OUT" | sed 's/^/       /'
+  fi
+
+  # 探测失败只警告，选 y 仍继续安装
+  SB="$WORK/sb-pty-continue"
+  new_bare_sandbox "$SB"
+  PTY_OUT=$(printf '\ny\n' | PATH="$PROBE_BIN:$FAKE_BIN:$PATH" FAKE_PROBE_FAIL_PORT=10808 \
+    script -qec "sh \"$SRC\" --root \"$SB\" --binary \"$STUB\" --dry-run" /dev/null 2>&1)
+  if printf '%s\n' "$PTY_OUT" | grep -qF '测试失败' &&
+    printf '%s\n' "$PTY_OUT" | grep -qF '仍要使用' &&
+    printf '%s\n' "$PTY_OUT" | grep -qF 'addr = "127.0.0.1:10808"' &&
+    printf '%s\n' "$PTY_OUT" | grep -qF '预演结束'; then
+    pass "终端交互：探测失败警告后选 y 可继续"
+  else
+    fail "终端交互：探测失败警告后选 y 可继续" "没有警告或没有继续"
+    printf '%s\n' "$PTY_OUT" | sed 's/^/       /'
+  fi
+
+  # 已给 --upstream 时不提示
+  SB="$WORK/sb-pty-upstream"
+  new_bare_sandbox "$SB"
+  PTY_OUT=$(printf '\n' | PATH="$PROBE_BIN:$FAKE_BIN:$PATH" \
+    script -qec "sh \"$SRC\" --root \"$SB\" --binary \"$STUB\" --dry-run --upstream 10.0.0.2:2080" /dev/null 2>&1)
+  if printf '%s\n' "$PTY_OUT" | grep -qF '请输入 SOCKS5 上游地址'; then
+    fail "终端交互：--upstream 不再提示" "仍然出现了提示"
+  elif printf '%s\n' "$PTY_OUT" | grep -qF 'addr = "10.0.0.2:2080"'; then
+    pass "终端交互：--upstream 不再提示"
+  else
+    fail "终端交互：--upstream 不再提示" "--upstream 没有写进预演配置"
+  fi
+
+  # 已有配置且没 --force 时不提示（那个文件不会重写，问了也不生效）
+  SB="$WORK/sb-pty-kept"
+  new_bare_sandbox "$SB"
+  mkdir -p "$SB/etc/xtp-rs"
+  printf 'listen = "[::]:10810"\nmmdb_path = ""\n\n[[upstream]]\nid = "u"\naddr = "10.0.0.2:2080"\n' \
+    >"$SB/etc/xtp-rs/config.toml"
+  PTY_OUT=$(printf '\n' | PATH="$PROBE_BIN:$FAKE_BIN:$PATH" \
+    script -qec "sh \"$SRC\" --root \"$SB\" --binary \"$STUB\" --dry-run" /dev/null 2>&1)
+  if printf '%s\n' "$PTY_OUT" | grep -qF '请输入 SOCKS5 上游地址'; then
+    fail "终端交互：保留已有配置时不提示" "仍然出现了提示"
+  elif printf '%s\n' "$PTY_OUT" | grep -qF '保留原样'; then
+    pass "终端交互：保留已有配置时不提示"
+  else
+    fail "终端交互：保留已有配置时不提示" "没有提示保留配置"
+  fi
+else
+  echo "skip 终端交互询问（没有 script 命令）"
 fi
 
 # ---------------------------------------------------------------- 7. mmdb 矩阵

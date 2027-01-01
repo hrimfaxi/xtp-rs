@@ -58,8 +58,8 @@
 
 ### 方式一：一键安装（systemd 主机）
 
-一条命令装完二进制、配置、MMDB、透明代理脚本与 systemd 单元，装完即生效（默认上游
-`127.0.0.1:10808`，用 `--upstream` 改）：
+一条命令装完二进制、配置、MMDB、透明代理脚本与 systemd 单元，装完即生效（交互安装会
+询问上游 SOCKS5 地址并做握手探测，直接回车用默认 `127.0.0.1:10808`，也可用 `--upstream` 指定）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hrimfaxi/xtp-rs/master/scripts/linux_install.sh | sudo sh
