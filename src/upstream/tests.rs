@@ -258,7 +258,8 @@ fn sample_window_detects_requests_without_replies() {
 }
 
 /// 采样用 fd 必须是 dup 出来的独立描述符：原连接关闭后，即使原 fd 编号被
-/// 新连接复用，采样仍读原 socket；token drop 时立即关闭 dup，不泄漏 fd。
+/// 新连接复用，采样仍读原 socket；token drop 时释放采样 fd（FdSample.fd 置
+/// None，Option<OwnedFd> 随之 Drop 关闭 dup，不泄漏 fd）。
 #[test]
 fn track_holds_duplicate_fd_until_token_drop() {
     use std::net::{TcpListener, TcpStream};
@@ -294,15 +295,14 @@ fn track_holds_duplicate_fd_until_token_drop() {
         "原 fd 关闭后 dup fd 应继续指向原 socket"
     );
 
-    // token drop 关闭 dup fd，避免 fd 泄漏
+    // token drop 后 close_fd 把 FdSample.fd 置为 None，其中 Option<OwnedFd>
+    // 的 Drop 负责真正关闭 dup fd；下面的 is_none 断言验证 close_fd 已执行。
+    // 不再用旧 fd 编号探测「已不可读」：并行测试时其他线程随时可能新建
+    // socket 复用刚释放的编号，探测结果受调度影响而偶发失败。
     drop(token);
     assert!(
         sample.fd.lock().unwrap().is_none(),
         "ConnToken drop 应释放采样 fd"
-    );
-    assert!(
-        get_tcp_info_ext_raw(dup_fd).is_none(),
-        "dup fd 关闭后不应再可读"
     );
 }
 
