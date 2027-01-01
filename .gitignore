@@ -5,6 +5,9 @@ tags
 my-mailmap
 session-*.md
 to_llm_sh.sh
+to_llm.sh
+testme
+test_build.sh
 
 # 本机交叉编译/部署参数：SDK 缓存与目标路由器，都不入库
 .sdk-*.conf
